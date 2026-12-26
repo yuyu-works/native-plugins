@@ -312,6 +312,11 @@ fn sanitize_hdr_channel(v: f32) -> f32 {
 /// RGB values (`1.0` = SDR paper white, `> 1.0` = HDR highlights) and encodes to opaque sRGB BGRA8.
 #[inline]
 pub fn tonemap_linear_rgb_to_srgb_bgra(r: f32, g: f32, b: f32) -> [u8; 4] {
+    tonemap(r, g, b, srgb_lut())
+}
+
+#[inline]
+fn tonemap(r: f32, g: f32, b: f32, lut: &[u8; 4097]) -> [u8; 4] {
     let mut r = sanitize_hdr_channel(r);
     let mut g = sanitize_hdr_channel(g);
     let mut b = sanitize_hdr_channel(b);
@@ -327,7 +332,6 @@ pub fn tonemap_linear_rgb_to_srgb_bgra(r: f32, g: f32, b: f32) -> [u8; 4] {
         b *= scale;
     }
 
-    let lut = srgb_lut();
     let to_u8 = |v: f32| -> u8 {
         if v <= 0.0 {
             0
@@ -341,6 +345,92 @@ pub fn tonemap_linear_rgb_to_srgb_bgra(r: f32, g: f32, b: f32) -> [u8; 4] {
     [to_u8(b), to_u8(g), to_u8(r), 255]
 }
 
+#[cfg(target_os = "windows")]
+fn hdr_pool() -> Option<&'static rayon::ThreadPool> {
+    static POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let cpus = std::thread::available_parallelism().ok()?.get();
+        let workers = (cpus - 1).min(4);
+        if workers < 2 {
+            return None;
+        }
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(workers)
+            .build()
+            .ok()
+    })
+    .as_ref()
+}
+
+#[cfg(target_os = "windows")]
+fn hdr_chunks<'a>(
+    src: &[u8],
+    src_stride: usize,
+    dst: &mut [u8],
+    dst_stride: usize,
+    pool: impl FnOnce() -> Option<&'a rayon::ThreadPool>,
+    convert: impl Fn(&[u8], &mut [u8]) + Sync,
+) {
+    use rayon::prelude::*;
+
+    if dst.len() / 4 >= 2_000_000 {
+        if let Some(pool) = pool() {
+            let rows = 32.min(dst.len() / dst_stride);
+            // The caller can unmap the texture as soon as we return. Join all chunks here.
+            pool.install(|| {
+                src.par_chunks(rows * src_stride)
+                    .zip(dst.par_chunks_mut(rows * dst_stride))
+                    .for_each(|(input, output)| convert(input, output));
+            });
+            return;
+        }
+    }
+    convert(src, dst);
+}
+
+fn convert_rows(
+    src: &[u8],
+    src_stride: usize,
+    dst: &mut [u8],
+    dst_stride: usize,
+    row_bytes: usize,
+    row: impl Fn(&[u8], &mut [u8]),
+) {
+    for (input, output) in src
+        .chunks_exact(src_stride)
+        .zip(dst.chunks_exact_mut(dst_stride))
+    {
+        row(&input[..row_bytes], output);
+    }
+}
+
+fn convert_hdr(
+    src: &[u8],
+    width: u32,
+    height: u32,
+    src_stride: usize,
+    bytes_per_pixel: usize,
+    dst: &mut Vec<u8>,
+    row: impl Fn(&[u8], &mut [u8]) + Sync,
+) -> usize {
+    let dst_stride = width as usize * 4;
+    let row_bytes = width as usize * bytes_per_pixel;
+    let h = height as usize;
+    dst.resize(dst_stride.saturating_mul(h), 0);
+    if width == 0 || h == 0 || src_stride < row_bytes || src.len() < src_stride.saturating_mul(h) {
+        return dst_stride;
+    }
+
+    let convert = |input: &[u8], output: &mut [u8]| {
+        convert_rows(input, src_stride, output, dst_stride, row_bytes, &row);
+    };
+    #[cfg(target_os = "windows")]
+    hdr_chunks(src, src_stride, dst, dst_stride, hdr_pool, convert);
+    #[cfg(not(target_os = "windows"))]
+    convert(src, dst);
+    dst_stride
+}
+
 /// Converts a `DXGI_FORMAT_R16G16B16A16_FLOAT` linear scRGB HDR buffer into tone-mapped SDR
 /// sRGB BGRA8 inside `dst`, returning `dst_stride` (`width * 4`).
 pub fn scrgb_f16_to_sdr_bgra(
@@ -351,31 +441,22 @@ pub fn scrgb_f16_to_sdr_bgra(
     sdr_white_scale: f32,
     dst: &mut Vec<u8>,
 ) -> usize {
-    let w = width as usize;
-    let h = height as usize;
-    let dst_stride = w * 4;
-    let needed = dst_stride.saturating_mul(h);
-    if dst.len() != needed {
-        dst.resize(needed, 0);
-    }
-    if w == 0 || h == 0 || src_stride < w * 8 || src.len() < src_stride.saturating_mul(h) {
-        return dst_stride;
-    }
+    let row = scrgb_row(sdr_white_scale);
+    convert_hdr(src, width, height, src_stride, 8, dst, row)
+}
 
+fn scrgb_row(sdr_white_scale: f32) -> impl Fn(&[u8], &mut [u8]) {
     let inv_white = 1.0 / sdr_white_scale.clamp(0.5, 20.0);
-    for y in 0..h {
-        let src_row = &src[y * src_stride..y * src_stride + w * 8];
-        let dst_row = &mut dst[y * dst_stride..y * dst_stride + dst_stride];
+    let lut = srgb_lut();
+    move |src_row, dst_row| {
         for (px_in, px_out) in src_row.chunks_exact(8).zip(dst_row.chunks_exact_mut(4)) {
             let r = f16_to_f32(u16::from_le_bytes([px_in[0], px_in[1]])) * inv_white;
             let g = f16_to_f32(u16::from_le_bytes([px_in[2], px_in[3]])) * inv_white;
             let b = f16_to_f32(u16::from_le_bytes([px_in[4], px_in[5]])) * inv_white;
-            let bgra = tonemap_linear_rgb_to_srgb_bgra(r, g, b);
+            let bgra = tonemap(r, g, b, lut);
             px_out.copy_from_slice(&bgra);
         }
     }
-
-    dst_stride
 }
 
 /// Converts a `DXGI_FORMAT_R10G10B10A2_UNORM` ST.2084 PQ BT.2020 HDR10 buffer into tone-mapped
@@ -389,27 +470,19 @@ pub fn rgb10a2_pq_to_sdr_bgra(
     studio_range: bool,
     dst: &mut Vec<u8>,
 ) -> usize {
-    let w = width as usize;
-    let h = height as usize;
-    let dst_stride = w * 4;
-    let needed = dst_stride.saturating_mul(h);
-    if dst.len() != needed {
-        dst.resize(needed, 0);
-    }
-    if w == 0 || h == 0 || src_stride < w * 4 || src.len() < src_stride.saturating_mul(h) {
-        return dst_stride;
-    }
+    let row = pq_row(sdr_white_nits, studio_range);
+    convert_hdr(src, width, height, src_stride, 4, dst, row)
+}
 
+fn pq_row(sdr_white_nits: f32, studio_range: bool) -> impl Fn(&[u8], &mut [u8]) {
+    let lut = srgb_lut();
     let pq_lut = if studio_range {
         pq_studio_10bit_nits_lut()
     } else {
         pq_full_10bit_nits_lut()
     };
     let inv_white_nits = 1.0 / sdr_white_nits.clamp(40.0, 1600.0);
-
-    for y in 0..h {
-        let src_row = &src[y * src_stride..y * src_stride + w * 4];
-        let dst_row = &mut dst[y * dst_stride..y * dst_stride + dst_stride];
+    move |src_row, dst_row| {
         for (px_in, px_out) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
             let word = u32::from_le_bytes([px_in[0], px_in[1], px_in[2], px_in[3]]);
             let r10 = (word & 0x3FF) as usize;
@@ -420,12 +493,10 @@ pub fn rgb10a2_pq_to_sdr_bgra(
             let g2020 = pq_lut[g10] * inv_white_nits;
             let b2020 = pq_lut[b10] * inv_white_nits;
             let (r709, g709, b709) = bt2020_to_bt709_linear(r2020, g2020, b2020);
-            let bgra = tonemap_linear_rgb_to_srgb_bgra(r709, g709, b709);
+            let bgra = tonemap(r709, g709, b709, lut);
             px_out.copy_from_slice(&bgra);
         }
     }
-
-    dst_stride
 }
 
 /// Converts a 10-bit SDR `DXGI_FORMAT_R10G10B10A2_UNORM` buffer (non-PQ sRGB/gamma 2.2) into
@@ -559,6 +630,82 @@ mod tests {
     fn pixel_at(buf: &[u8], stride: usize, x: usize, y: usize) -> [u8; 4] {
         let off = y * stride + x * 4;
         [buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]
+    }
+
+    #[test]
+    fn hdr_rejects_empty_short_and_narrow_surfaces() {
+        fn check(bpp: usize, convert: impl Fn(&[u8], u32, u32, usize, &mut Vec<u8>) -> usize) {
+            let mut dst = vec![0xaa; 24];
+            let stride = 3 * bpp + 7;
+            let short = vec![0; stride * 2 - 1];
+            assert_eq!(convert(&short, 3, 2, stride, &mut dst), 12);
+            assert_eq!(convert(&[0; 64], 3, 2, 3 * bpp - 1, &mut dst), 12);
+            assert_eq!(dst, [0xaa; 24]);
+            assert_eq!(convert(&[], 3, 0, stride, &mut dst), 12);
+            assert!(dst.is_empty());
+            assert_eq!(convert(&[], 0, 3, 0, &mut dst), 0);
+            assert!(dst.is_empty());
+        }
+
+        check(8, |src, w, h, stride, dst| {
+            scrgb_f16_to_sdr_bgra(src, w, h, stride, 2.5, dst)
+        });
+        check(4, |src, w, h, stride, dst| {
+            rgb10a2_pq_to_sdr_bgra(src, w, h, stride, 200.0, true, dst)
+        });
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn large_hdr_frames_use_multiple_chunks_and_match_serial_bytes() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // Force two workers even on a small runner. The last chunk has fewer rows.
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+        let (w, h) = (2001, 1001);
+        let check = |bpp: usize, row: &(dyn Fn(&[u8], &mut [u8]) + Sync)| {
+            let pitch = w * bpp + 13;
+            let mut src = vec![0xee; pitch * h];
+            for (y, line) in src.chunks_exact_mut(pitch).enumerate() {
+                for (x, p) in line[..w * bpp].chunks_exact_mut(bpp).enumerate() {
+                    // Vary all three channels across rows, including FP16 NaNs and infinities.
+                    let bits = (y * w + x) as u16;
+                    p[..2].copy_from_slice(&bits.to_le_bytes());
+                    p[2..4].copy_from_slice(&bits.rotate_left(5).to_le_bytes());
+                    if bpp == 8 {
+                        p[4..6].copy_from_slice(&bits.rotate_right(3).to_le_bytes());
+                    }
+                }
+            }
+            let run = |workers: Option<&rayon::ThreadPool>| {
+                let mut dst = vec![0; w * h * 4];
+                let chunks = AtomicUsize::new(0);
+                hdr_chunks(
+                    &src,
+                    pitch,
+                    &mut dst,
+                    w * 4,
+                    || workers,
+                    |input, output| {
+                        chunks.fetch_add(1, Ordering::Relaxed);
+                        convert_rows(input, pitch, output, w * 4, w * bpp, row);
+                    },
+                );
+                (dst, chunks.load(Ordering::Relaxed))
+            };
+            let (serial, single) = run(None);
+            let (parallel, chunks) = run(Some(&pool));
+            assert_eq!(single, 1);
+            assert!(chunks > 1, "only {chunks} chunk on two workers");
+            assert!(parallel == serial);
+        };
+        check(8, &scrgb_row(2.5));
+        for studio in [false, true] {
+            check(4, &pq_row(200.0, studio));
+        }
     }
 
     #[test]

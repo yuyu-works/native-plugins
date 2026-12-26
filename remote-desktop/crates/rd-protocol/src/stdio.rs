@@ -16,7 +16,7 @@ pub const PLUGIN_MIN_PROTOCOL_VERSION: u32 = 4;
 
 /// What this binary can do beyond protocol 4, as `rd.ready` reports it. A host sends nothing
 /// outside protocol 4 that is not named here. Never rename or drop an entry.
-pub const PLUGIN_CAPABILITIES: [&str; 5] = [
+pub const PLUGIN_CAPABILITIES: &[&str] = &[
     // Takes `input.releaseAll` on `rd/control`.
     "input.releaseAll",
     // Passes over `rd/control` messages it does not know instead of closing the channel.
@@ -27,6 +27,11 @@ pub const PLUGIN_CAPABILITIES: [&str; 5] = [
     "cursor.image",
     // Accepts bitrate and FPS updates on rd/control.
     "video.rate",
+    // Accepts back and forward on mouseButton events.
+    "input.sideButtons",
+    // Only macOS can deliver native magnification gestures.
+    #[cfg(target_os = "macos")]
+    "input.zoom",
 ];
 
 /// Version compiled from workspace `Cargo.toml`, as `rd.ready` reports it: without the build number.
@@ -218,7 +223,7 @@ mod tests {
         let ready = PluginStdioMessage::RdReady {
             version: PLUGIN_VERSION.to_string(),
             protocol_version: PLUGIN_PROTOCOL_VERSION,
-            capabilities: PLUGIN_CAPABILITIES.map(String::from).to_vec(),
+            capabilities: PLUGIN_CAPABILITIES.iter().copied().map(String::from).collect(),
             platform: "darwin".to_string(),
             hardware_encoder: true,
             permissions: PermissionsState {
@@ -234,10 +239,14 @@ mod tests {
             env!("CARGO_PKG_VERSION").split('+').next().unwrap()
         );
         assert_eq!(v["protocolVersion"], 4);
-        assert_eq!(
-            v["capabilities"],
-            serde_json::json!(["input.releaseAll", "control.skipUnknown", "input.clicks", "cursor.image", "video.rate"])
-        );
+        let mut expected = vec![
+            "input.releaseAll", "control.skipUnknown", "input.clicks", "cursor.image", "video.rate",
+            "input.sideButtons",
+        ];
+        if cfg!(target_os = "macos") {
+            expected.push("input.zoom");
+        }
+        assert_eq!(v["capabilities"], serde_json::json!(expected));
         assert_eq!(v["hardwareEncoder"], true);
         assert_eq!(v["permissions"]["screenRecording"], true);
         assert_eq!(v["permissions"]["accessibility"], false);

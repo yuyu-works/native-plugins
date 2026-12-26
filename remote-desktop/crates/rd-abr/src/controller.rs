@@ -6,8 +6,8 @@
 //!   reference chain remains intact.
 //! - IDR keyframes are ONLY generated for: session start/unpause, display/resolution reconfigure,
 //!   explicit viewer `requestKeyframe`, or an actual post-encode drop.
-//! - Congestion is detected via queueing delay (`rtt - min_rtt_10s > 60 ms`) rather than a fixed
-//!   absolute RTT ceiling, preserving full throughput on high-RTT high-bandwidth links.
+//! - Queueing delay is relative to the baseline RTT. Once warmed up, a lone slow acknowledgment
+//!   holds the current rate while the next sample confirms or clears the spike.
 //! - Slow viewer decoding (`decodeMs`) only adjusts target resolution cap and NEVER collapses bitrate.
 
 use crate::preset::{preset_profile_for, QualityProfile};
@@ -53,6 +53,8 @@ const MAX_ACTIVE_SEND_GAP: Duration = Duration::from_millis(250);
 const KEYFRAME_RATE_WINDOW: Duration = Duration::from_secs(60);
 /// Latest round trips checked for a standing queue.
 const STANDING_QUEUE_SAMPLES: usize = 12;
+/// Keep the startup response until we have matched this many ACKs to sent frames.
+const QUEUE_WARMUP_ACKS: u32 = 8;
 
 /// Resolution ladder (vertical height in pixels) used when slow decoding steps down resolution.
 const RESOLUTION_LADDER: &[u32] = &[2160, 1440, 1080, 720, 540];
@@ -179,6 +181,7 @@ pub struct AbrController {
     pending_idr_reason: Option<IdrReason>,
     emit_config: bool,
     healthy_acks_streak: u32,
+    warmup_acks_left: u32,
     slow_decode_streak: u32,
     fast_decode_streak: u32,
     dropped_frames: u64,
@@ -227,6 +230,7 @@ impl AbrController {
             pending_idr_reason: Some(IdrReason::Initial),
             emit_config: true,
             healthy_acks_streak: 0,
+            warmup_acks_left: QUEUE_WARMUP_ACKS,
             slow_decode_streak: 0,
             fast_decode_streak: 0,
             dropped_frames: 0,
@@ -306,6 +310,7 @@ impl AbrController {
         self.in_flight_bytes = 0;
         self.opened_frames = MIN_IN_FLIGHT_FRAMES;
         self.healthy_acks_streak = 0;
+        self.warmup_acks_left = QUEUE_WARMUP_ACKS;
         self.ewma_rtt_ms = 0.0;
         self.min_rtt_ms = 0.0;
         self.base_rtt_ms = 0.0;
@@ -374,6 +379,25 @@ impl AbrController {
             .map(|&(_, v)| v)
             .fold(f64::INFINITY, f64::min);
         fastest.is_finite() && fastest - self.base_rtt_ms > QUEUE_DELAY_CONGESTION_MS
+    }
+
+    fn smoothed_queue_is_congested(&self) -> bool {
+        self.queue_delay_ms > QUEUE_DELAY_CONGESTION_MS
+            || (self.queue_delay_ms > 35.0 && self.queue_delay_trend_ms() > 15.0)
+    }
+
+    fn sustained_queue(&self) -> bool {
+        let slow_acks = self
+            .recent_queue_delays
+            .iter()
+            .rev()
+            .take(2)
+            .filter(|&&delay| delay > QUEUE_DELAY_CONGESTION_MS)
+            .count();
+        // A single slow RTT still limits frames in flight. A rate cut needs more evidence.
+        slow_acks == 2
+            || self.smoothed_queue_is_congested()
+            || (self.rtt_window.len() >= 2 && self.queue_stands())
     }
 
     /// Whether the oldest frame in flight has waited longer than a healthy round trip.
@@ -511,9 +535,13 @@ impl AbrController {
             self.dropped_frames += 1;
             // Notice: NEVER set `pending_idr_reason` here — pre-encode skip does not break DPB!
             // A full frame window alone is no congestion: on a long link the acks are on their way.
-            if byte_budget_hit || self.oldest_ack_overdue(now) {
+            let overdue = self.oldest_ack_overdue(now);
+            if byte_budget_hit || overdue {
                 self.healthy_acks_streak = 0;
-                self.step_down_on_congestion(now, None);
+                // A large frame can fill the budget even when ACKs are on time.
+                if overdue || self.warmup_acks_left > 0 || self.sustained_queue() {
+                    self.step_down_on_congestion(now, None);
+                }
             }
             return FrameDecision::Drop;
         }
@@ -657,14 +685,26 @@ impl AbrController {
         let resolution_changed = self.observe_decode_time(ack.decode_ms, now);
 
         // Network congestion / BWE adaptation driven strictly by queueing delay + delivery rate.
-        let delay_trend_ms = self.queue_delay_trend_ms();
-        let congested = sample_queue_delay_ms > QUEUE_DELAY_CONGESTION_MS
-            || self.queue_delay_ms > QUEUE_DELAY_CONGESTION_MS
-            || (self.queue_delay_ms > 35.0 && delay_trend_ms > 15.0);
+        // After idle the first RTT sets the rolling minimum, hiding a spike from the delay sample.
+        let spike = sample_queue_delay_ms > QUEUE_DELAY_CONGESTION_MS
+            || (self.warmup_acks_left == 0 && self.rtt_window.len() == 1 && self.queue_stands());
+        let congested = if self.warmup_acks_left > 0 {
+            if matched_entry.is_some() {
+                self.warmup_acks_left -= 1;
+            }
+            spike || self.smoothed_queue_is_congested()
+        } else if matched_entry.is_none() {
+            return resolution_changed;
+        } else {
+            self.sustained_queue() || self.oldest_ack_overdue(now)
+        };
 
         if congested {
             self.healthy_acks_streak = 0;
             self.step_down_on_congestion(now, measured_delivery_bps);
+        } else if spike {
+            // Do not treat this as a healthy ACK or let a delivery burst raise BWE.
+            self.healthy_acks_streak = 0;
         } else {
             // Pull BWE upward immediately when active delivery measurements exceed our current estimate.
             if let Some(measured) = measured_delivery_bps {
@@ -1082,17 +1122,50 @@ mod tests {
         link_bps: f64,
         lost: fn(u32) -> bool,
     ) -> LinkRun {
-        let start = Instant::now();
+        let frames = drive_link(abr, rtt_ms, link_bps, 0..30 * 60, |_, frame| {
+            if lost(frame.seq) {
+                frame.stall = rtt_ms / 1000.0;
+            }
+        });
+        let mut delays: Vec<_> = frames
+            .iter()
+            .filter(|&&(sent, _)| sent >= 10.0)
+            .map(|&(sent, arrived)| (arrived - sent) * 1000.0)
+            .collect();
+        delays.sort_by(f64::total_cmp);
+        LinkRun {
+            fps: delays.len() as f64 / 20.0,
+            delay_ms: delays[delays.len() / 2],
+        }
+    }
+
+    struct LinkFrame {
+        seq: u32,
+        bytes: u32,
+        bps: f64,
+        stall: f64,
+        ack: bool,
+    }
+
+    /// Each tick is a capture opportunity at 60 Hz. Return (sent, arrived) in seconds.
+    fn drive_link(
+        abr: &mut AbrController,
+        rtt_ms: f64,
+        link_bps: f64,
+        ticks: impl IntoIterator<Item = u32>,
+        shape: impl Fn(u32, &mut LinkFrame),
+    ) -> Vec<(f64, f64)> {
+        let start = abr.last_bitrate_step_at;
         let at = |secs: f64| start + Duration::from_secs_f64(secs);
         let one_way = rtt_ms / 2000.0;
         let mut on_the_way: VecDeque<(f64, u32, u32)> = VecDeque::new();
-        let mut delays: Vec<f64> = Vec::new();
+        let mut frames = Vec::new();
         let mut link_free = 0.0_f64;
         let mut last_arrival = 0.0_f64;
         let mut next_due = 0.0_f64;
         let mut last_sent: Option<f64> = None;
 
-        for tick in 0..30 * 60_u32 {
+        for tick in ticks {
             let now = f64::from(tick) / 60.0;
             while let Some(&(arrival, seq, bytes)) = on_the_way.front() {
                 if arrival + one_way > now {
@@ -1127,22 +1200,25 @@ mod tests {
                 None => 120_000,
             };
             let seq = abr.alloc_seq();
-            abr.on_media_frame_sent(seq, bytes, force_keyframe, emit_config, at(now));
-            link_free = link_free.max(now) + f64::from(bytes) * 8.0 / link_bps;
-            let resent = if lost(seq) { rtt_ms / 1000.0 } else { 0.0 };
-            last_arrival = last_arrival.max(link_free + one_way + resent);
-            on_the_way.push_back((last_arrival, seq, bytes));
+            let mut frame = LinkFrame {
+                seq,
+                bytes,
+                bps: link_bps,
+                stall: 0.0,
+                ack: true,
+            };
+            shape(tick, &mut frame);
+            abr.on_media_frame_sent(seq, frame.bytes, force_keyframe, emit_config, at(now));
+            link_free = link_free.max(now) + f64::from(frame.bytes) * 8.0 / frame.bps;
+            last_arrival = last_arrival.max(link_free + one_way + frame.stall);
+            frames.push((now, last_arrival));
+            if frame.ack {
+                on_the_way.push_back((last_arrival, seq, frame.bytes));
+            }
             last_sent = Some(now);
             next_due = (next_due + abr.frame_interval().as_secs_f64()).max(now);
-            if tick >= 10 * 60 {
-                delays.push((last_arrival - now) * 1000.0);
-            }
         }
-        delays.sort_by(f64::total_cmp);
-        LinkRun {
-            fps: delays.len() as f64 / 20.0,
-            delay_ms: delays[delays.len() / 2],
-        }
+        frames
     }
 
     fn direct_auto() -> AbrController {
@@ -1181,6 +1257,221 @@ mod tests {
         let mut abr = direct_auto();
         let run = run_link(&mut abr, 350.0, 30e6, |seq| seq % 20 == 0);
         assert!(run.fps > 13.5, "got {} fps", run.fps);
+    }
+
+    // Keeping the startup rules throughout a run gives the pre-filter control case.
+    fn unfiltered() -> AbrController {
+        let mut abr = direct_auto();
+        abr.warmup_acks_left = u32::MAX;
+        abr
+    }
+
+    #[test]
+    fn only_matched_acks_warm_up_the_filter_and_handback_resets_it() {
+        for matched in [7, 8] {
+            let mut abr = direct_auto();
+            let start = abr.last_bitrate_step_at;
+            let initial = abr.target_bitrate_bps();
+            let unknown = abr.alloc_seq();
+            abr.on_ack(unknown, None, start);
+            let ticks = (0..matched).chain([24, 29]);
+            drive_link(&mut abr, 5.0, f64::INFINITY, ticks, |tick, frame| {
+                if tick == 24 {
+                    frame.stall = 0.065;
+                }
+            });
+            assert_eq!(abr.target_bitrate_bps() < initial, matched == 7);
+
+            let late = abr.next_seq - 1;
+            let now = start + Duration::from_millis(500);
+            abr.set_video_rate(Some((3_000_000, 30)), now);
+            abr.on_ack(late, None, now);
+            assert_eq!(abr.target_bitrate_bps(), 3_000_000);
+            abr.set_video_rate(None, now);
+            abr.on_ack(late, None, now + Duration::from_millis(50));
+            assert_eq!(abr.warmup_acks_left, QUEUE_WARMUP_ACKS);
+            assert!(abr.recent_queue_delays.is_empty());
+        }
+    }
+
+    #[test]
+    fn one_slow_ack_holds_the_rate_but_two_cut_it() {
+        let run = |mut abr: AbrController, spikes: u32| {
+            // 5 ms RTT, no serialization delay. Keep the window clear while waiting for
+            // the 70 ms round trip, which crosses both the cut and recovery cooldowns.
+            let ticks = (0..47 + spikes).chain(53..58);
+            drive_link(&mut abr, 5.0, f64::INFINITY, ticks, |tick, frame| {
+                if (47..47 + spikes).contains(&tick) {
+                    frame.stall = 0.065;
+                }
+            });
+            assert_eq!(abr.min_rtt_ms(), 5.0);
+            abr.target_bitrate_bps()
+        };
+        let initial = direct_auto().target_bitrate_bps();
+        assert!(run(unfiltered(), 1) < initial);
+        assert_eq!(run(direct_auto(), 1), initial);
+        assert!(run(direct_auto(), 2) < initial);
+    }
+
+    fn after_idle_ack(healthy_acks: u64, rtt_ms: u64) -> (AbrController, Instant) {
+        let mut abr = direct_auto();
+        let start = abr.last_bitrate_step_at;
+        for i in 0..healthy_acks {
+            let sent = start + Duration::from_millis(i * 20);
+            let seq = abr.alloc_seq();
+            abr.on_media_frame_sent(seq, 10_000, i == 0, i == 0, sent);
+            abr.on_ack(seq, None, sent + Duration::from_millis(5));
+        }
+        assert_eq!(abr.warmup_acks_left, 0);
+        assert_eq!(abr.min_rtt_ms(), 5.0);
+
+        let sent = start + Duration::from_secs(11);
+        let seq = abr.alloc_seq();
+        abr.on_media_frame_sent(seq, 10_000, false, false, sent);
+        let ack = sent + Duration::from_millis(rtt_ms);
+        abr.on_ack(seq, None, ack);
+        (abr, ack)
+    }
+
+    #[test]
+    fn first_slow_ack_after_idle_holds_the_rate_until_the_next_ack() {
+        for (next_rtt_ms, expected_bps) in [(5, 10_000_000), (70, 8_500_000)] {
+            let (mut abr, first_ack) = after_idle_ack(8, 70);
+            assert_eq!(abr.in_flight_count(), 0);
+            assert_eq!(abr.rtt_window.len(), 1);
+            // This frame-window guard alone used to trigger a rate cut.
+            assert!(abr.queue_stands());
+            assert_eq!(abr.target_bitrate_bps(), 10_000_000);
+            assert!(!abr.sustained_queue());
+
+            let sent = first_ack + Duration::from_millis(20);
+            let seq = abr.alloc_seq();
+            abr.on_media_frame_sent(seq, 10_000, false, false, sent);
+            abr.on_ack(seq, None, sent + Duration::from_millis(next_rtt_ms));
+            assert_eq!(abr.target_bitrate_bps(), expected_bps);
+        }
+    }
+
+    #[test]
+    fn first_slow_ack_after_idle_does_not_complete_a_recovery_streak() {
+        let (healthy, _) = after_idle_ack(9, 5);
+        assert!(healthy.target_bitrate_bps() > 10_000_000);
+        let (slow, _) = after_idle_ack(9, 70);
+        assert_eq!(slow.target_bitrate_bps(), 10_000_000);
+        assert_eq!(slow.healthy_acks_streak, 0);
+    }
+
+    #[test]
+    fn brief_byte_budget_hit_after_one_slow_idle_ack_only_skips_encoding() {
+        let (mut abr, first_ack) = after_idle_ack(8, 70);
+        let sent = first_ack + Duration::from_millis(20);
+        let seq = abr.alloc_seq();
+        abr.on_media_frame_sent(seq, abr.in_flight_byte_budget(), false, false, sent);
+        assert_eq!(
+            abr.on_dirty_frame(sent + Duration::from_millis(17)),
+            FrameDecision::Drop
+        );
+        assert_eq!(abr.target_bitrate_bps(), 10_000_000);
+    }
+
+    #[test]
+    fn a_single_spike_with_a_rising_smoothed_queue_still_cuts_the_rate() {
+        let mut abr = direct_auto();
+        let initial = abr.target_bitrate_bps();
+        drive_link(&mut abr, 5.0, f64::INFINITY, (0..=24).chain([36]), |tick, frame| {
+            if tick == 24 {
+                frame.stall = 0.180;
+            }
+        });
+        assert!((35.0..60.0).contains(&abr.queue_delay_ms()));
+        assert!(abr.queue_delay_trend_ms() > 15.0);
+        assert!(abr.target_bitrate_bps() < initial);
+    }
+
+    #[test]
+    fn a_short_byte_budget_hit_skips_encoding_without_cutting_the_rate() {
+        let run = |mut abr: AbrController| {
+            drive_link(&mut abr, 5.0, f64::INFINITY, 0..=26, |tick, frame| {
+                if tick == 24 {
+                    frame.bytes = 70_000;
+                    frame.stall = 0.015;
+                }
+            });
+            assert_eq!(abr.stats().dropped_frames, 1);
+            assert_eq!(abr.in_flight_count(), 1);
+            assert_eq!(abr.stats().idr_reasons.initial, 1);
+            abr.target_bitrate_bps()
+        };
+        let initial = direct_auto().target_bitrate_bps();
+        assert!(run(unfiltered()) < initial);
+        assert_eq!(run(direct_auto()), initial);
+    }
+
+    #[test]
+    fn full_window_with_an_overdue_ack_still_cuts_the_rate() {
+        let mut abr = direct_auto();
+        let initial = abr.target_bitrate_bps();
+        drive_link(&mut abr, 5.0, f64::INFINITY, 0..=28, |tick, frame| {
+            if tick == 24 {
+                frame.bytes = 70_000;
+                frame.ack = false;
+            }
+        });
+        assert_eq!(abr.stats().dropped_frames, 4);
+        assert!(abr.target_bitrate_bps() < initial);
+    }
+
+    #[test]
+    fn filtering_preserves_delivery_latency_and_recovery_on_disrupted_links() {
+        // Count only arrivals inside the run. Recovery is the time to receive 55 fresh
+        // frames within one second after the disruption, excluding any queued backlog.
+        let measure = |mut abr: AbrController, end: f64, shape: fn(u32, &mut LinkFrame)| {
+            let frames = drive_link(&mut abr, 5.0, 30e6, 0..30 * 60, shape);
+            let mut delays: Vec<_> = frames
+                .iter()
+                .filter(|&&(_, arrived)| arrived < 30.0)
+                .map(|&(sent, arrived)| (arrived - sent) * 1000.0)
+                .collect();
+            delays.sort_by(f64::total_cmp);
+            let fps = delays.len() as f64 / 30.0;
+            let p95 = delays[(delays.len() * 95).div_ceil(100) - 1];
+            let recovered = frames
+                .windows(55)
+                .find(|batch| batch[0].0 >= end && batch[54].1 - batch[0].0 <= 1.0)
+                .expect("did not recover to 55 delivered fps");
+            (fps, p95, recovered[54].1 - end)
+        };
+        let compare = |name: &str, end: f64, shape: fn(u32, &mut LinkFrame)| {
+            let old = measure(unfiltered(), end, shape);
+            let new = measure(direct_auto(), end, shape);
+            assert!(
+                new.0 >= old.0 && new.1 <= old.1 && new.2 <= old.2,
+                "{name} (fps, P95 ms, recovery s): {new:?} vs {old:?}"
+            );
+        };
+        compare("two slow confirmations", 2.1, |tick, frame| {
+            if tick == 120 || tick == 121 {
+                frame.stall = 0.065;
+            }
+        });
+        compare("lost first ACK", 0.0, |_, frame| {
+            if frame.seq == 1 {
+                // Leave room for the next frame so its cumulative ACK can release both.
+                frame.bytes = 60_000;
+                frame.ack = false;
+            }
+        });
+        compare("30 to 1 to 30 Mbps", 10.0, |tick, frame| {
+            if (180..600).contains(&tick) {
+                frame.bps = 1e6;
+            }
+        });
+        compare("periodic stalls", 10.0, |tick, frame| {
+            if (60..600).contains(&tick) && tick % 60 == 0 {
+                frame.stall = 0.100;
+            }
+        });
     }
 
     #[test]

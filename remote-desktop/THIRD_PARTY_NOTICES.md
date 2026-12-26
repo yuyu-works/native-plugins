@@ -46,7 +46,11 @@ the files that hold it.
 - `bytes 1.12.2`: MIT, https://github.com/tokio-rs/bytes
 - `cc 1.14.0`: MIT OR Apache-2.0, https://github.com/rust-lang/cc-rs
 - `cfg-if 1.0.5`: MIT OR Apache-2.0, https://github.com/rust-lang/cfg-if
+- `crossbeam-deque 0.8.8`: MIT OR Apache-2.0, https://github.com/crossbeam-rs/crossbeam
+- `crossbeam-epoch 0.9.21`: MIT OR Apache-2.0, https://github.com/crossbeam-rs/crossbeam
+- `crossbeam-utils 0.8.23`: MIT OR Apache-2.0, https://github.com/crossbeam-rs/crossbeam
 - `document-features 0.2.12`: MIT OR Apache-2.0, https://github.com/slint-ui/document-features
+- `either 1.19.0`: MIT OR Apache-2.0, https://github.com/rayon-rs/either
 - `errno 0.3.15`: MIT OR Apache-2.0, https://github.com/lambda-fairy/rust-errno
 - `fast_image_resize 6.2.0`: MIT OR Apache-2.0, https://github.com/cykooz/fast_image_resize
 - `find-msvc-tools 0.1.18`: MIT OR Apache-2.0, https://github.com/rust-lang/cc-rs
@@ -70,6 +74,8 @@ the files that hold it.
 - `quote 1.0.47`: MIT OR Apache-2.0, https://github.com/dtolnay/quote
 - `r-efi 7.2.0`: MIT OR Apache-2.0 OR LGPL-2.1-or-later, https://github.com/r-efi/r-efi
   (ships no license file)
+- `rayon 1.12.0`: MIT OR Apache-2.0, https://github.com/rayon-rs/rayon
+- `rayon-core 1.13.0`: MIT OR Apache-2.0, https://github.com/rayon-rs/rayon
 - `safe_arch 0.7.4`: Zlib OR Apache-2.0 OR MIT, https://github.com/Lokathor/safe_arch
 - `same-file 1.0.6`: Unlicense/MIT, https://github.com/BurntSushi/same-file
 - `serde 1.0.230`: MIT OR Apache-2.0, https://github.com/serde-rs/serde
@@ -112,7 +118,7 @@ the files that hold it.
 
 ## License texts
 
-### autocfg 1.5.2 (LICENSE-APACHE), cc 1.14.0 (LICENSE-APACHE), cfg-if 1.0.5 (LICENSE-APACHE), errno 0.3.15 (LICENSE-APACHE), find-msvc-tools 0.1.18 (LICENSE-APACHE), jobserver 0.1.35 (LICENSE-APACHE), log 0.4.35 (LICENSE-APACHE), nasm-rs 0.3.2 (LICENSE-APACHE), num-traits 0.2.19 (LICENSE-APACHE), signal-hook-registry 1.4.9 (LICENSE-APACHE), socket2 0.6.7 (LICENSE-APACHE), wasi 0.11.1+wasi-snapshot-preview1 (LICENSE-APACHE)
+### autocfg 1.5.2 (LICENSE-APACHE), cc 1.14.0 (LICENSE-APACHE), cfg-if 1.0.5 (LICENSE-APACHE), crossbeam-deque 0.8.8 (LICENSE-APACHE), crossbeam-epoch 0.9.21 (LICENSE-APACHE), crossbeam-utils 0.8.23 (LICENSE-APACHE), either 1.19.0 (LICENSE-APACHE), errno 0.3.15 (LICENSE-APACHE), find-msvc-tools 0.1.18 (LICENSE-APACHE), jobserver 0.1.35 (LICENSE-APACHE), log 0.4.35 (LICENSE-APACHE), nasm-rs 0.3.2 (LICENSE-APACHE), num-traits 0.2.19 (LICENSE-APACHE), rayon 1.12.0 (LICENSE-APACHE), rayon-core 1.13.0 (LICENSE-APACHE), signal-hook-registry 1.4.9 (LICENSE-APACHE), socket2 0.6.7 (LICENSE-APACHE), wasi 0.11.1+wasi-snapshot-preview1 (LICENSE-APACHE)
 
 ```text
 Apache License
@@ -504,6 +510,38 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
+### crossbeam-deque 0.8.8 (LICENSE-MIT), crossbeam-epoch 0.9.21 (LICENSE-MIT), crossbeam-utils 0.8.23 (LICENSE-MIT)
+
+```text
+The MIT License (MIT)
+
+Copyright (c) 2019 The Crossbeam Project Developers
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+```
+
 ### document-features 0.2.12 (LICENSE-APACHE)
 
 ```text
@@ -604,6 +642,36 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+```
+
+### either 1.19.0 (LICENSE-MIT)
+
+```text
+Copyright (c) 2015
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
 ```
 
 ### errno 0.3.15 (LICENSE-MIT)
@@ -1936,6 +2004,36 @@ Apache License
       of your accepting any such warranty or additional liability.
 
    END OF TERMS AND CONDITIONS
+```
+
+### rayon 1.12.0 (LICENSE-MIT), rayon-core 1.13.0 (LICENSE-MIT)
+
+```text
+Copyright (c) 2010 The Rust Project Developers
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
 ```
 
 ### safe_arch 0.7.4 (LICENSE-MIT.md)
