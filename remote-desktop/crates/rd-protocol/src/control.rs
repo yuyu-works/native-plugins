@@ -97,6 +97,8 @@ pub enum MouseButton {
     Left,
     Right,
     Middle,
+    Back,
+    Forward,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -106,6 +108,14 @@ pub enum MouseButtonAction {
     Up,
     Click,
     DoubleClick,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ZoomPhase {
+    Begin,
+    Change,
+    End,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -128,7 +138,7 @@ fn deserialize_clicks<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Opti
         .map(|clicks| clicks as u8))
 }
 
-/// All 6 remote desktop input event variants.
+/// Remote desktop input events.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum RemoteDesktopInputEvent {
@@ -158,6 +168,15 @@ pub enum RemoteDesktopInputEvent {
     Wheel {
         delta_x: f64,
         delta_y: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        x: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        y: Option<f64>,
+    },
+    Zoom {
+        /// Fractional change since the previous event. Zero at begin and end.
+        amount: f64,
+        phase: ZoomPhase,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         x: Option<f64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -730,6 +749,50 @@ mod tests {
         let mut out = (body.len() as u32).to_be_bytes().to_vec();
         out.extend_from_slice(body.as_bytes());
         out
+    }
+
+    #[test]
+    fn side_buttons_and_zoom_round_trip_on_the_control_stream() {
+        for event in [
+            r#"{"kind":"mouseButton","button":"back","action":"down"}"#,
+            r#"{"kind":"mouseButton","button":"forward","action":"up","x":0.5,"y":0.2}"#,
+            r#"{"kind":"zoom","phase":"begin","amount":0.0}"#,
+            r#"{"kind":"zoom","phase":"change","amount":0.05,"x":0.25,"y":0.5}"#,
+            r#"{"kind":"zoom","phase":"change","amount":-0.05}"#,
+            r#"{"kind":"zoom","phase":"end","amount":0.0,"x":0.25,"y":0.5}"#,
+        ] {
+            let body = format!(r#"{{"type":"input","event":{event}}}"#);
+            let decoded = ControlMessageDecoder::new()
+                .push::<HostControlMessage>(&framed(&body))
+                .unwrap();
+            assert_eq!(
+                serde_json::to_value(&decoded[0]).unwrap(),
+                serde_json::from_str::<serde_json::Value>(&body).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_zoom_does_not_break_the_next_input() {
+        let wire: Vec<u8> = [
+            r#"{"type":"input","event":{"kind":"zoom","phase":"unknown","amount":0}}"#,
+            r#"{"type":"input","event":{"kind":"zoom","phase":"change","amount":"0.05"}}"#,
+            r#"{"type":"input","event":{"kind":"zoom","phase":"end","amount":0}}"#,
+            r#"{"type":"input.releaseAll"}"#,
+        ]
+        .iter()
+        .flat_map(|body| framed(body))
+        .collect();
+        let decoded = ControlMessageDecoder::new()
+            .push_skipping::<HostControlMessage>(&wire, |kind, _| kind == "input")
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(decoded).unwrap(),
+            serde_json::json!([
+                {"type":"input","event":{"kind":"zoom","phase":"end","amount":0.0}},
+                {"type":"input.releaseAll"}
+            ])
+        );
     }
 
     #[test]

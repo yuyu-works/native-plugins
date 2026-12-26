@@ -159,7 +159,7 @@ async fn async_main() {
                         let ready = PluginStdioMessage::RdReady {
                             version: PLUGIN_VERSION.to_string(),
                             protocol_version,
-                            capabilities: PLUGIN_CAPABILITIES.map(String::from).to_vec(),
+                            capabilities: PLUGIN_CAPABILITIES.iter().copied().map(String::from).collect(),
                             platform: backend.platform_name().to_string(),
                             hardware_encoder: backend.hardware_encoder_available(),
                             permissions: last_permissions,

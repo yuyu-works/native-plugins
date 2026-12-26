@@ -166,14 +166,8 @@ extern "C" {
         modifier_flags: u64,
         click_state: u8,
     ) -> bool;
-    fn kettu_rd_macos_wheel(
-        display_id: u32,
-        delta_x: f64,
-        delta_y: f64,
-        has_pos: bool,
-        norm_x: f64,
-        norm_y: f64,
-    ) -> bool;
+    fn kettu_rd_macos_wheel(wheel_x: i32, wheel_y: i32) -> bool;
+    fn kettu_rd_macos_zoom(phase: i64, amount: f64) -> bool;
     fn kettu_rd_macos_key(keycode: u16, is_down: bool, modifier_flags: u64) -> bool;
     fn kettu_rd_macos_text(utf16_ptr: *const u16, utf16_len: usize, modifier_flags: u64) -> bool;
 }
@@ -831,6 +825,10 @@ impl MacOsBackend {
             .held_button()
             .map_or(-1, |button| i32::from(button_index(button)))
     }
+
+    fn move_pointer(&self, display_id: u32, x: f64, y: f64) {
+        unsafe { kettu_rd_macos_mouse_move(display_id, x, y, self.dragging_button()) };
+    }
 }
 
 fn button_index(button: MouseButton) -> u8 {
@@ -838,7 +836,13 @@ fn button_index(button: MouseButton) -> u8 {
         MouseButton::Left => 0,
         MouseButton::Right => 1,
         MouseButton::Middle => 2,
+        MouseButton::Back => 3,
+        MouseButton::Forward => 4,
     }
+}
+
+fn post_zoom(phase: i64, amount: f64) -> bool {
+    unsafe { kettu_rd_macos_zoom(phase, amount) }
 }
 
 fn post_keys(events: &[MacKeyEvent]) {
@@ -1047,7 +1051,7 @@ impl PlatformBackend for MacOsBackend {
     }
 
     fn release_all_inputs(&self) {
-        let (keys, buttons) = self.input().release_all();
+        let (keys, buttons) = self.input().release_all(post_zoom);
         post_keys(&keys);
         for button in buttons {
             // Up, where the pointer is.
@@ -1069,15 +1073,7 @@ impl PlatformBackend for MacOsBackend {
         }
         match event {
             RemoteDesktopInputEvent::MouseMove { x, y } => {
-                let drag = self.dragging_button();
-                let _ = unsafe {
-                    kettu_rd_macos_mouse_move(
-                        display_id,
-                        x.clamp(0.0, 1.0),
-                        y.clamp(0.0, 1.0),
-                        drag,
-                    )
-                };
+                self.move_pointer(display_id, *x, *y);
                 InputResult::Ok(None)
             }
             RemoteDesktopInputEvent::MouseMoveRel { dx, dy } => {
@@ -1133,18 +1129,26 @@ impl PlatformBackend for MacOsBackend {
                 post_keys(&plan.keys.after);
                 InputResult::Ok(None)
             }
+            RemoteDesktopInputEvent::Zoom { phase, amount, x, y } => {
+                if let (Some(x), Some(y)) = (x, y) {
+                    self.move_pointer(display_id, *x, *y);
+                }
+                self.input().zoom(*phase, *amount, post_zoom);
+                InputResult::Ok(None)
+            }
             RemoteDesktopInputEvent::Wheel {
                 delta_x,
                 delta_y,
                 x,
                 y,
             } => {
-                let has_pos = x.is_some() && y.is_some();
-                let nx = x.unwrap_or(0.0).clamp(0.0, 1.0);
-                let ny = y.unwrap_or(0.0).clamp(0.0, 1.0);
-                let _ = unsafe {
-                    kettu_rd_macos_wheel(display_id, *delta_x, *delta_y, has_pos, nx, ny)
-                };
+                if let (Some(x), Some(y)) = (x, y) {
+                    self.move_pointer(display_id, *x, *y);
+                }
+                let (dx, dy) = self.input().wheel(*delta_x, *delta_y, Instant::now());
+                if dx != 0 || dy != 0 {
+                    unsafe { kettu_rd_macos_wheel(dx, dy) };
+                }
                 InputResult::Ok(None)
             }
             RemoteDesktopInputEvent::Key {
@@ -1175,6 +1179,17 @@ impl PlatformBackend for MacOsBackend {
 mod tests {
     use super::*;
     use rd_protocol::parse_avcc_config;
+
+    #[test]
+    fn side_buttons_keep_their_number_for_drags_and_releases() {
+        let mut input = MacInput::default();
+        for (button, number) in [(MouseButton::Back, 3), (MouseButton::Forward, 4)] {
+            input.mouse_button(button, MouseButtonAction::Down, &[], false, None);
+            assert_eq!(input.held_button().map(button_index), Some(number));
+        }
+        let (_, buttons) = input.release_all(|_, _| panic!("unexpected zoom"));
+        assert_eq!(buttons.into_iter().map(button_index).collect::<Vec<_>>(), [4, 3]);
+    }
 
     fn synthetic_bgra(w: u32, h: u32, tick: u32) -> Vec<u8> {
         let mut buf = vec![0u8; (w as usize) * (h as usize) * 4];

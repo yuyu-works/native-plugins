@@ -108,13 +108,13 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     MAPVK_VK_TO_VSC, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN,
     MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE,
     MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL,
-    MOUSEINPUT, VIRTUAL_KEY,
+    MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT, VIRTUAL_KEY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetCursorInfo, GetCursorPos, GetForegroundWindow, GetSystemMetrics, GetWindowThreadProcessId,
     LoadCursorW, CURSORINFO, CURSOR_SHOWING, HCURSOR, IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_IBEAM,
     IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, SM_CXDOUBLECLK, SM_CXVIRTUALSCREEN, SM_CYDOUBLECLK, SM_CYVIRTUALSCREEN,
-    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WHEEL_DELTA,
+    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WHEEL_DELTA, XBUTTON1, XBUTTON2,
 };
 
 /// How often a viewer hears that the desktop still cannot be captured.
@@ -1677,6 +1677,17 @@ fn mouse_input(
     }
 }
 
+fn mouse_button_inputs(button: MouseButton) -> (INPUT, INPUT) {
+    let (down, up, data) = match button {
+        MouseButton::Left => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, 0),
+        MouseButton::Right => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, 0),
+        MouseButton::Middle => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, 0),
+        MouseButton::Back => (MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, u32::from(XBUTTON1)),
+        MouseButton::Forward => (MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, u32::from(XBUTTON2)),
+    };
+    (mouse_input(0, 0, data, down), mouse_input(0, 0, data, up))
+}
+
 fn key_input(vk: u16, scan: u16, flags: KEYBD_EVENT_FLAGS) -> INPUT {
     INPUT {
         r#type: INPUT_KEYBOARD,
@@ -1770,12 +1781,8 @@ impl WindowsBackend {
             batch.push(win_key_event_to_input(ev));
         }
         for button in plan.mouse_ups {
-            let up_flag = match button {
-                MouseButton::Left => MOUSEEVENTF_LEFTUP,
-                MouseButton::Right => MOUSEEVENTF_RIGHTUP,
-                MouseButton::Middle => MOUSEEVENTF_MIDDLEUP,
-            };
-            batch.push(mouse_input(0, 0, 0, up_flag));
+            let (_, up) = mouse_button_inputs(button);
+            batch.push(up);
         }
         send_inputs(&batch);
     }
@@ -1990,9 +1997,10 @@ impl PlatformBackend for WindowsBackend {
         // Never block pure key-up or mouse-button-up releases on UIPI: if an elevated window
         // took focus while a modifier or button was held, we must still clear tracker state
         // and send the release events so keys never stick pressed.
-        let is_release_event = matches!(
+        // Unsupported zoom events must not trigger a restriction notice either.
+        let bypass_uipi = matches!(
             event,
-            RemoteDesktopInputEvent::Key {
+            RemoteDesktopInputEvent::Zoom { .. } | RemoteDesktopInputEvent::Key {
                 action: KeyAction::Up,
                 ..
             } | RemoteDesktopInputEvent::MouseButton {
@@ -2000,7 +2008,7 @@ impl PlatformBackend for WindowsBackend {
                 ..
             }
         );
-        if !is_release_event && foreground_access(self.self_elevated) == ForegroundAccess::Blocked {
+        if !bypass_uipi && foreground_access(self.self_elevated) == ForegroundAccess::Blocked {
             return InputResult::UipiBlocked(
                 "An elevated administrator window is in the foreground and blocks user-level input injection (UIPI).".into(),
             );
@@ -2011,6 +2019,7 @@ impl PlatformBackend for WindowsBackend {
         let h = (rect.bottom - rect.top).max(1) as f64;
 
         match event {
+            RemoteDesktopInputEvent::Zoom { .. } => InputResult::Ok(None),
             RemoteDesktopInputEvent::MouseMove { x, y } => {
                 let px = rect.left + (x.clamp(0.0, 1.0) * (w - 1.0)).round() as i32;
                 let py = rect.top + (y.clamp(0.0, 1.0) * (h - 1.0)).round() as i32;
@@ -2069,11 +2078,7 @@ impl PlatformBackend for WindowsBackend {
                     let _ = unsafe { GetCursorPos(&mut pt) };
                     (pt.x, pt.y)
                 };
-                let (down_flag, up_flag) = match button {
-                    MouseButton::Left => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
-                    MouseButton::Right => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
-                    MouseButton::Middle => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
-                };
+                let (down, up) = mouse_button_inputs(*button);
                 let mut last_clicks = self.clicks.lock().unwrap_or_else(|e| e.into_inner());
                 match action {
                     MouseButtonAction::Down | MouseButtonAction::Click => {
@@ -2092,25 +2097,21 @@ impl PlatformBackend for WindowsBackend {
                             batch.push(move_to(px, point.1));
                         }
                         if plan.click_before {
-                            batch.push(mouse_input(0, 0, 0, down_flag));
-                            batch.push(mouse_input(0, 0, 0, up_flag));
+                            batch.extend([down, up]);
                         }
-                        batch.push(mouse_input(0, 0, 0, down_flag));
+                        batch.push(down);
                         if *action == MouseButtonAction::Click {
-                            batch.push(mouse_input(0, 0, 0, up_flag));
+                            batch.push(up);
                             // Taps in a row would walk the pointer away otherwise.
                             if plan.x.is_some() {
                                 batch.push(move_to(point.0, point.1));
                             }
                         }
                     }
-                    MouseButtonAction::Up => batch.push(mouse_input(0, 0, 0, up_flag)),
+                    MouseButtonAction::Up => batch.push(up),
                     MouseButtonAction::DoubleClick => {
                         last_clicks.double_click(*button, point, Instant::now());
-                        batch.push(mouse_input(0, 0, 0, down_flag));
-                        batch.push(mouse_input(0, 0, 0, up_flag));
-                        batch.push(mouse_input(0, 0, 0, down_flag));
-                        batch.push(mouse_input(0, 0, 0, up_flag));
+                        batch.extend([down, up, down, up]);
                     }
                 }
                 for ev in key_plan.post_keys {
@@ -2137,17 +2138,17 @@ impl PlatformBackend for WindowsBackend {
                         MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
                     ));
                 }
-                if delta_y.abs() > 0.01 {
-                    let amount = ((-delta_y) * (WHEEL_DELTA as f64) / 40.0)
-                        .round()
-                        .clamp(-12000.0, 12000.0) as i32;
-                    batch.push(mouse_input(0, 0, amount as u32, MOUSEEVENTF_WHEEL));
+                let scale = WHEEL_DELTA as f64 / 40.0;
+                let (dx, dy) = self
+                    .input_tracker
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .plan_wheel(*delta_x * scale, -*delta_y * scale, Instant::now());
+                if dy != 0 {
+                    batch.push(mouse_input(0, 0, dy.clamp(-12000, 12000) as u32, MOUSEEVENTF_WHEEL));
                 }
-                if delta_x.abs() > 0.01 {
-                    let amount = ((*delta_x) * (WHEEL_DELTA as f64) / 40.0)
-                        .round()
-                        .clamp(-12000.0, 12000.0) as i32;
-                    batch.push(mouse_input(0, 0, amount as u32, MOUSEEVENTF_HWHEEL));
+                if dx != 0 {
+                    batch.push(mouse_input(0, 0, dx.clamp(-12000, 12000) as u32, MOUSEEVENTF_HWHEEL));
                 }
                 send_inputs(&batch);
                 InputResult::Ok(None)
@@ -2192,6 +2193,18 @@ impl PlatformBackend for WindowsBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn side_buttons_use_x_flags_and_keep_their_data_on_release() {
+        for (button, data) in [(MouseButton::Back, XBUTTON1), (MouseButton::Forward, XBUTTON2)] {
+            let (down, up) = mouse_button_inputs(button);
+            let (down, up) = unsafe { (down.Anonymous.mi, up.Anonymous.mi) };
+            assert_eq!(down.dwFlags, MOUSEEVENTF_XDOWN);
+            assert_eq!(up.dwFlags, MOUSEEVENTF_XUP);
+            assert_eq!(down.mouseData, u32::from(data));
+            assert_eq!(up.mouseData, down.mouseData);
+        }
+    }
 
     #[test]
     fn reads_custom_handles_without_setting_the_system_cursor() {
