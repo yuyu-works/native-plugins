@@ -3,17 +3,18 @@
 //! OS Screen Recording TCC grants can verify real H.264 `avcC` + IDR + delta + JPEG streaming
 //! and input/cursor handling end-to-end.
 
-use crate::platform::{CaptureEvent, CaptureStream, CapturedFrame, InputResult, PlatformBackend};
+use crate::platform::{
+    capture_clock_us, CaptureEvent, CaptureStream, CapturedFrame, InputResult, PlatformBackend,
+};
 use rd_protocol::{
     CursorShape, DisplayInfo, PermissionKind, PermissionsState, RemoteDesktopInputEvent,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::sync::mpsc;
 
 struct SyntheticConfig {
-    display_id: u32,
     width: u32,
     height: u32,
     fps: u32,
@@ -28,14 +29,12 @@ struct SyntheticCaptureStream {
 impl CaptureStream for SyntheticCaptureStream {
     fn reconfigure(
         &mut self,
-        display_id: u32,
         width: u32,
         height: u32,
         fps: u32,
         local_cursor: bool,
     ) -> Result<(), String> {
         let mut guard = self.cfg.lock().unwrap_or_else(|e| e.into_inner());
-        guard.display_id = display_id;
         guard.width = (width & !1).max(16);
         guard.height = (height & !1).max(16);
         guard.fps = fps.clamp(1, 60);
@@ -126,10 +125,10 @@ impl PlatformBackend for SyntheticTestBackend {
         height: u32,
         fps: u32,
         local_cursor: bool,
+        _cursor_images: bool,
     ) -> Result<(Box<dyn CaptureStream>, mpsc::Receiver<CaptureEvent>), String> {
         let stop = Arc::new(AtomicBool::new(false));
         let cfg = Arc::new(Mutex::new(SyntheticConfig {
-            display_id,
             width: (width & !1).max(16),
             height: (height & !1).max(16),
             fps: fps.clamp(1, 60),
@@ -142,20 +141,20 @@ impl PlatformBackend for SyntheticTestBackend {
         std::thread::Builder::new()
             .name("yuyu-rd-synthetic".into())
             .spawn(move || {
-                let start = Instant::now();
                 let mut tick: u32 = 0;
                 while !stop_bg.load(Ordering::Relaxed) {
-                    let (did, w, h, fps_now, local_cur) = {
+                    let (w, h, fps_now, local_cur) = {
                         let c = cfg_bg.lock().unwrap_or_else(|e| e.into_inner());
-                        (c.display_id, c.width, c.height, c.fps, c.local_cursor)
+                        (c.width, c.height, c.fps, c.local_cursor)
                     };
                     let stride = (w as usize) * 4;
                     let mut data = vec![0u8; stride * (h as usize)];
-                    draw_synthetic_frame(&mut data, w as usize, h as usize, did, tick);
+                    draw_synthetic_frame(&mut data, w as usize, h as usize, display_id, tick);
                     tick = tick.wrapping_add(1);
 
-                    let ts_us = start.elapsed().as_micros() as u64;
+                    let ts_us = capture_clock_us();
                     let frame = CapturedFrame::from_bgra(
+                        display_id,
                         data,
                         w,
                         h,
@@ -187,6 +186,7 @@ impl PlatformBackend for SyntheticTestBackend {
         _display_id: u32,
         event: &RemoteDesktopInputEvent,
         _map_primary_modifier: bool,
+        _cursor_images: bool,
     ) -> InputResult {
         {
             let mut cnt = self.injected_count.lock().unwrap_or_else(|e| e.into_inner());
@@ -203,7 +203,13 @@ impl PlatformBackend for SyntheticTestBackend {
                 let mut c = self.cursor.lock().unwrap_or_else(|e| e.into_inner());
                 c.0 = (c.0 + dx / 1280.0).clamp(0.0, 1.0);
                 c.1 = (c.1 + dy / 720.0).clamp(0.0, 1.0);
-                InputResult::Ok(Some((c.0, c.1, true, CursorShape::Arrow)))
+                InputResult::Ok(Some(crate::cursor::CursorState {
+                    x: c.0,
+                    y: c.1,
+                    visible: true,
+                    shape: CursorShape::Arrow,
+                    image: None,
+                }))
             }
             _ => InputResult::Ok(None),
         }

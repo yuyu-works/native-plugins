@@ -1,0 +1,643 @@
+//! Switching displays with a made-up computer: two displays, whose captures do what a test says.
+//! A picture's timestamp tells which display, and which capture of it, the picture came from.
+
+use crate::encoder::{AsyncEncodedOutput, EncodeOptions, EncodedFrame, VideoEncoder};
+use crate::platform::{CaptureEvent, CaptureStream, CapturedFrame, InputResult, PlatformBackend};
+use crate::session::SessionManager;
+use bytes::Bytes;
+use rd_ipc::{
+    encode_bus_frame, encode_open_payload, BusEvent, BusFrame, BusFrameDecoder, BusFrameType,
+    OpenPayload, StreamBusClient,
+};
+use rd_protocol::{
+    encode_control_message, ControlMessageDecoder, CursorShape, DisplayInfo, FrameKind,
+    HostControlMessage, NoticeCode, PermissionKind, PermissionsState, PluginControlMessage,
+    QualityPreset, RemoteDesktopInputEvent, SessionMode, VideoCodec, VideoPacketDecoder,
+};
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
+use tokio::sync::mpsc;
+
+const FIRST: u32 = 11;
+const SECOND: u32 = 22;
+const CONTROL: u32 = 2;
+const VIDEO: u32 = 4;
+
+/// What the next capture of a display does. Without a plan it gives a picture at once.
+#[derive(Clone, Copy)]
+enum Plan {
+    Silent,
+    Fails,
+    /// The OS hands over another display's pictures.
+    ShowsInstead(u32),
+    Slow(Duration),
+}
+
+struct Capture {
+    display_id: u32,
+    tx: mpsc::Sender<CaptureEvent>,
+}
+
+pub(crate) struct Desk {
+    plans: Mutex<HashMap<u32, VecDeque<Plan>>>,
+    captures: Mutex<Vec<Capture>>,
+    running: Arc<AtomicUsize>,
+    pub(crate) capture_updates: Arc<Mutex<Vec<u32>>>,
+    permitted: AtomicBool,
+    displays_on: AtomicBool,
+    encode_time: Duration,
+}
+
+struct DeskStream {
+    running: Arc<AtomicUsize>,
+    capture_updates: Arc<Mutex<Vec<u32>>>,
+}
+
+impl CaptureStream for DeskStream {
+    fn reconfigure(&mut self, _w: u32, _h: u32, fps: u32, _cursor: bool) -> Result<(), String> {
+        self.capture_updates.lock().unwrap().push(fps);
+        Ok(())
+    }
+}
+
+impl Drop for DeskStream {
+    fn drop(&mut self) {
+        self.running.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+fn picture(display_id: u32, timestamp_us: u64) -> CaptureEvent {
+    let (w, h) = (64u32, 36u32);
+    CaptureEvent::Frame(CapturedFrame::from_bgra(
+        display_id,
+        vec![display_id as u8; (w * h * 4) as usize],
+        w,
+        h,
+        (w * 4) as usize,
+        timestamp_us,
+        false,
+        Some(true),
+    ))
+}
+
+/// The timestamp of picture `n` of the `capture`th capture, counted over both displays.
+fn stamp(display_id: u32, capture: usize, n: u64) -> u64 {
+    display_id as u64 * 1_000_000 + capture as u64 * 1_000 + n
+}
+
+fn display_of(timestamp_us: u64) -> u32 {
+    (timestamp_us / 1_000_000) as u32
+}
+
+impl Desk {
+    pub(crate) fn new(encode_time: Duration) -> Arc<Self> {
+        Arc::new(Self {
+            plans: Mutex::default(),
+            captures: Mutex::default(),
+            running: Arc::default(),
+            capture_updates: Arc::default(),
+            permitted: AtomicBool::new(true),
+            displays_on: AtomicBool::new(true),
+            encode_time,
+        })
+    }
+
+    fn plan(&self, display_id: u32, plans: &[Plan]) {
+        let mut all = self.plans.lock().unwrap();
+        all.entry(display_id).or_default().extend(plans);
+    }
+
+    fn captures_of(&self, display_id: u32) -> usize {
+        let captures = self.captures.lock().unwrap();
+        captures.iter().filter(|c| c.display_id == display_id).count()
+    }
+
+    /// A picture from every capture of `display_id` there ever was, also from ended ones.
+    fn late_picture(&self, display_id: u32, n: u64) {
+        for (i, c) in self.captures.lock().unwrap().iter().enumerate() {
+            if c.display_id == display_id {
+                let _ = c.tx.try_send(picture(display_id, stamp(display_id, i, n)));
+            }
+        }
+    }
+}
+
+struct SlowEncoder {
+    size: (u32, u32),
+    time: Duration,
+}
+
+impl VideoEncoder for SlowEncoder {
+    fn is_hardware(&self) -> bool {
+        true
+    }
+    fn dimensions(&self) -> (u32, u32) {
+        self.size
+    }
+    fn update_bitrate(&mut self, _bitrate_bps: u32) {}
+    fn encode_bgra_with_options(
+        &mut self,
+        _bgra: &[u8],
+        _width: u32,
+        _height: u32,
+        _stride: usize,
+        _timestamp_us: u64,
+        options: EncodeOptions,
+    ) -> Result<Option<EncodedFrame>, String> {
+        std::thread::sleep(self.time);
+        Ok(Some(EncodedFrame {
+            avcc_config: Some(vec![1, 66, 0, 30, 0xff, 0xe0, 0]),
+            payload: vec![0, 0, 0, 2, 0x65, 0x88],
+            is_keyframe: options.force_keyframe,
+            hardware_encoded: true,
+        }))
+    }
+}
+
+impl PlatformBackend for Desk {
+    fn platform_name(&self) -> &'static str {
+        "test"
+    }
+    fn hardware_encoder_available(&self) -> bool {
+        true
+    }
+    fn probe_permissions(&self) -> PermissionsState {
+        PermissionsState {
+            screen_recording: self.permitted.load(Ordering::SeqCst),
+            accessibility: true,
+        }
+    }
+    fn request_permission(&self, _permission: PermissionKind) -> (bool, PermissionsState) {
+        (true, self.probe_permissions())
+    }
+    fn list_displays(&self) -> Vec<DisplayInfo> {
+        if !self.displays_on.load(Ordering::SeqCst) {
+            return Vec::new();
+        }
+        // Of one size, so that the encoder stays the same one after a switch.
+        [FIRST, SECOND]
+            .into_iter()
+            .enumerate()
+            .map(|(index, id)| DisplayInfo {
+                id,
+                index: index as u8,
+                name: format!("Display {id}"),
+                width: 640,
+                height: 360,
+                scale_factor: 1.0,
+                primary: index == 0,
+            })
+            .collect()
+    }
+    fn start_capture(
+        &self,
+        display_id: u32,
+        _width: u32,
+        _height: u32,
+        _fps: u32,
+        _local_cursor: bool,
+        _cursor_images: bool,
+    ) -> Result<(Box<dyn CaptureStream>, mpsc::Receiver<CaptureEvent>), String> {
+        let plan = self
+            .plans
+            .lock()
+            .unwrap()
+            .get_mut(&display_id)
+            .and_then(VecDeque::pop_front);
+        if !self.permitted.load(Ordering::SeqCst) || !self.displays_on.load(Ordering::SeqCst) {
+            return Err("no capture".into());
+        }
+        if let Some(Plan::Slow(time)) = plan {
+            std::thread::sleep(time);
+        }
+        let (tx, rx) = mpsc::channel(4);
+        let mut captures = self.captures.lock().unwrap();
+        let nth = captures.len();
+        captures.push(Capture {
+            display_id,
+            tx: tx.clone(),
+        });
+        match plan {
+            Some(Plan::Fails) => return Err("the display is not there yet".into()),
+            Some(Plan::Silent) => {}
+            Some(Plan::ShowsInstead(other)) => {
+                let _ = tx.try_send(picture(other, stamp(other, nth, 0)));
+            }
+            Some(Plan::Slow(_)) | None => {
+                let _ = tx.try_send(picture(display_id, stamp(display_id, nth, 0)));
+            }
+        }
+        self.running.fetch_add(1, Ordering::SeqCst);
+        let stream = DeskStream {
+            running: self.running.clone(),
+            capture_updates: self.capture_updates.clone(),
+        };
+        Ok((Box::new(stream), rx))
+    }
+    fn create_h264_encoder(
+        &self,
+        width: u32,
+        height: u32,
+        _fps: u32,
+        _bitrate_bps: u32,
+        _output: Option<mpsc::UnboundedSender<AsyncEncodedOutput>>,
+    ) -> Option<Box<dyn VideoEncoder>> {
+        Some(Box::new(SlowEncoder {
+            size: (width, height),
+            time: self.encode_time,
+        }))
+    }
+    fn cursor_state(&self, _display_id: u32) -> Option<(f64, f64, bool, CursorShape)> {
+        None
+    }
+    fn inject_input(
+        &self,
+        _display_id: u32,
+        _event: &RemoteDesktopInputEvent,
+        _map_primary_modifier: bool,
+        _cursor_images: bool,
+    ) -> InputResult {
+        InputResult::Ok(None)
+    }
+    fn release_all_inputs(&self) {}
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum Seen {
+    Ready,
+    /// `displays.changed`, with the display that is active now.
+    Switched(u8),
+    Notice(NoticeCode),
+    Config,
+    /// The display index the packet names, whether it is a keyframe, and the picture's timestamp.
+    Picture(u8, bool, u64),
+}
+
+struct Viewer {
+    io: DuplexStream,
+    bus: BusFrameDecoder,
+    control: ControlMessageDecoder,
+    video: VideoPacketDecoder,
+    seen: Vec<Seen>,
+}
+
+impl Viewer {
+    async fn open(desk: Arc<Desk>) -> Self {
+        let (client_io, io) = tokio::io::duplex(1 << 20);
+        let mut client = StreamBusClient::from_async_stream(client_io);
+        let mut sessions = SessionManager::new(desk, client.handle.clone());
+        tokio::spawn(async move {
+            while let Some(event) = client.events.recv().await {
+                let done = matches!(event, BusEvent::Disconnected { .. });
+                sessions.handle_bus_event(event).await;
+                if done {
+                    break;
+                }
+            }
+        });
+        let mut viewer = Self {
+            io,
+            bus: BusFrameDecoder::new(),
+            control: ControlMessageDecoder::new(),
+            video: VideoPacketDecoder::new(),
+            seen: Vec::new(),
+        };
+        for (stream_id, channel) in [(CONTROL, "rd/control"), (VIDEO, "rd/video")] {
+            let open = encode_open_payload(&OpenPayload {
+                host_id: None,
+                plugin_id: None,
+                channel: channel.into(),
+                init_window: Some(1 << 20),
+                meta: Some(BTreeMap::from([("viewerId".into(), "v".into())])),
+                peer_device_id: None,
+                peer_device_name: None,
+                via: None,
+            })
+            .unwrap();
+            viewer.write(BusFrameType::Open, stream_id, open).await;
+        }
+        viewer
+            .send(HostControlMessage::SessionStart {
+                viewer_id: "v".into(),
+                mode: SessionMode::View,
+                quality: QualityPreset::Smooth,
+                codec: VideoCodec::H264,
+                display_index: 0,
+                map_primary_modifier: true,
+                local_cursor: true,
+                cursor_images: false,
+                transport_hint: None,
+            })
+            .await;
+        viewer
+    }
+
+    /// Opened, with a picture of the first display on the screen.
+    async fn watching(desk: Arc<Desk>) -> Self {
+        let mut viewer = Self::open(desk).await;
+        viewer
+            .until("the first picture", |s| matches!(s, Seen::Picture(..)))
+            .await;
+        viewer
+    }
+
+    async fn write(&mut self, frame_type: BusFrameType, stream_id: u32, payload: Vec<u8>) {
+        let frame = BusFrame {
+            frame_type,
+            stream_id,
+            payload: Bytes::from(payload),
+        };
+        let wire = encode_bus_frame(&frame).unwrap();
+        self.io.write_all(&wire).await.unwrap();
+    }
+
+    async fn send(&mut self, message: HostControlMessage) {
+        let wire = encode_control_message(&message).unwrap();
+        self.write(BusFrameType::Data, CONTROL, wire).await;
+    }
+
+    async fn select(&mut self, display_index: u8) {
+        self.send(HostControlMessage::SessionSelectDisplay { display_index })
+            .await;
+    }
+
+    /// Reads for up to `time`, or until `done` holds for something seen in this call. Pictures are
+    /// acknowledged as a client does it.
+    async fn read(&mut self, time: Duration, done: impl Fn(&Seen) -> bool) -> bool {
+        let deadline = Instant::now() + time;
+        let mut buf = vec![0u8; 1 << 16];
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let Ok(read) = tokio::time::timeout(left, self.io.read(&mut buf)).await else {
+                return false;
+            };
+            let from = self.seen.len();
+            let mut acks = Vec::new();
+            for frame in self.bus.push(&buf[..read.unwrap()]).unwrap() {
+                if frame.frame_type != BusFrameType::Data {
+                    continue;
+                }
+                if frame.stream_id == VIDEO {
+                    for packet in self.video.push(&frame.payload).unwrap() {
+                        let h = packet.header;
+                        self.seen.push(match h.frame_kind {
+                            FrameKind::H264Config => Seen::Config,
+                            kind => {
+                                acks.push(h.seq);
+                                let key = kind == FrameKind::H264Key;
+                                Seen::Picture(h.display_index, key, h.timestamp_us)
+                            }
+                        });
+                    }
+                    continue;
+                }
+                for message in self.control.push(&frame.payload).unwrap() {
+                    match message {
+                        PluginControlMessage::SessionReady { .. } => self.seen.push(Seen::Ready),
+                        PluginControlMessage::DisplaysChanged {
+                            active_display_index,
+                            ..
+                        } => self.seen.push(Seen::Switched(active_display_index)),
+                        PluginControlMessage::Notice { code, .. } => {
+                            self.seen.push(Seen::Notice(code))
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            for seq in acks {
+                self.send(HostControlMessage::VideoAck {
+                    seq,
+                    decode_ms: None,
+                    recv_at_us: None,
+                    bytes: None,
+                })
+                .await;
+            }
+            if self.seen[from..].iter().any(&done) {
+                return true;
+            }
+        }
+    }
+
+    async fn until(&mut self, what: &str, done: impl Fn(&Seen) -> bool) {
+        let found = self.read(Duration::from_secs(10), done).await;
+        assert!(found, "never saw {what}: {:?}", self.seen);
+    }
+
+    async fn rest(&mut self, ms: u64) {
+        self.read(Duration::from_millis(ms), |_| false).await;
+    }
+
+    /// What came after the last switch to `index`.
+    fn after_switch(&self, index: u8) -> &[Seen] {
+        let at = self.seen.iter().rposition(|s| *s == Seen::Switched(index));
+        &self.seen[at.expect("a switch") + 1..]
+    }
+
+    fn notices(&self) -> Vec<NoticeCode> {
+        let codes = self.seen.iter().filter_map(|s| match s {
+            Seen::Notice(code) => Some(*code),
+            _ => None,
+        });
+        codes.collect()
+    }
+}
+
+fn is_picture_of(display_id: u32) -> impl Fn(&Seen) -> bool {
+    move |s| matches!(s, Seen::Picture(_, _, ts) if display_of(*ts) == display_id)
+}
+
+/// Every picture is one of `display_id`, sent as `index`, and the first one starts the video anew.
+fn assert_starts_with(seen: &[Seen], index: u8, display_id: u32) {
+    let video: Vec<&Seen> = seen
+        .iter()
+        .filter(|s| matches!(s, Seen::Config | Seen::Picture(..)))
+        .collect();
+    assert_eq!(video.first(), Some(&&Seen::Config), "{seen:?}");
+    assert!(matches!(video[1], Seen::Picture(_, true, _)), "{seen:?}");
+    for s in video {
+        if let Seen::Picture(shown_as, _, ts) = s {
+            assert_eq!((*shown_as, display_of(*ts)), (index, display_id), "{seen:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_display_that_is_still_waking_up_is_waited_for_without_the_old_picture() {
+    let desk = Desk::new(Duration::ZERO);
+    desk.plan(SECOND, &[Plan::Fails, Plan::Silent]);
+    let mut viewer = Viewer::watching(desk.clone()).await;
+    let switched_at = Instant::now();
+    viewer.select(1).await;
+    viewer.until("the switch", |s| *s == Seen::Switched(1)).await;
+    // A client without a picture asks for a keyframe, which repeats the last picture there is.
+    viewer.send(HostControlMessage::VideoRequestKeyframe).await;
+    viewer
+        .until("the wait", |s| *s == Seen::Notice(NoticeCode::DisplayWaiting))
+        .await;
+    let waited = switched_at.elapsed();
+    assert!(waited >= Duration::from_millis(950), "told after {waited:?}");
+    viewer.send(HostControlMessage::VideoRequestKeyframe).await;
+    viewer.until("the second display", is_picture_of(SECOND)).await;
+    viewer.rest(200).await;
+
+    assert_starts_with(viewer.after_switch(1), 1, SECOND);
+    assert_eq!(
+        viewer.notices(),
+        [NoticeCode::DisplayWaiting, NoticeCode::DisplayReady]
+    );
+    assert_eq!(desk.captures_of(SECOND), 3);
+    assert_eq!(desk.running.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn pictures_of_the_old_display_that_come_late_are_left_out() {
+    // One picture is still in the encoder, and others are still delivered, after the switch.
+    let desk = Desk::new(Duration::from_millis(150));
+    desk.plan(SECOND, &[Plan::Slow(Duration::from_millis(400))]);
+    let mut viewer = Viewer::watching(desk.clone()).await;
+    desk.late_picture(FIRST, 1);
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    viewer.select(1).await;
+    viewer.until("the switch", |s| *s == Seen::Switched(1)).await;
+    desk.late_picture(FIRST, 2);
+    viewer.rest(100).await;
+    desk.late_picture(FIRST, 3);
+    viewer.until("the second display", is_picture_of(SECOND)).await;
+    desk.late_picture(FIRST, 4);
+    viewer.rest(300).await;
+
+    assert_starts_with(viewer.after_switch(1), 1, SECOND);
+    assert_eq!(viewer.notices(), []);
+}
+
+#[tokio::test]
+async fn another_display_never_stands_in_for_the_chosen_one() {
+    let desk = Desk::new(Duration::ZERO);
+    desk.plan(SECOND, &[Plan::ShowsInstead(FIRST)]);
+    let mut viewer = Viewer::watching(desk.clone()).await;
+    viewer.select(1).await;
+    viewer.until("the second display", is_picture_of(SECOND)).await;
+
+    assert_starts_with(viewer.after_switch(1), 1, SECOND);
+    assert_eq!(desk.captures_of(SECOND), 2);
+}
+
+#[tokio::test]
+async fn two_quick_switches_end_on_the_last_display() {
+    let desk = Desk::new(Duration::ZERO);
+    desk.plan(SECOND, &[Plan::Slow(Duration::from_millis(300))]);
+    let mut viewer = Viewer::watching(desk.clone()).await;
+    viewer.select(1).await;
+    viewer.select(0).await;
+    viewer.until("the switch", |s| *s == Seen::Switched(0)).await;
+    viewer.until("the first display", is_picture_of(FIRST)).await;
+    desk.late_picture(SECOND, 1);
+    viewer.rest(1_200).await;
+
+    let after = viewer.after_switch(0);
+    assert_starts_with(after, 0, FIRST);
+    // A picture taken after the switch back, not the one from before both switches.
+    let old = |s: &Seen| matches!(s, Seen::Picture(_, _, ts) if *ts < stamp(FIRST, 1, 0));
+    assert!(!after.iter().any(old), "{after:?}");
+    assert_eq!(viewer.notices(), []);
+    assert_eq!(desk.running.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_missing_permission_and_a_computer_without_displays_are_still_told_apart_from_a_wait() {
+    let desk = Desk::new(Duration::ZERO);
+    desk.permitted.store(false, Ordering::SeqCst);
+    let mut viewer = Viewer::open(desk).await;
+    viewer.rest(1_300).await;
+    assert_eq!(viewer.notices(), [NoticeCode::PermissionLost]);
+
+    let desk = Desk::new(Duration::ZERO);
+    desk.displays_on.store(false, Ordering::SeqCst);
+    let mut viewer = Viewer::open(desk).await;
+    viewer.rest(1_300).await;
+    assert_eq!(viewer.notices(), [NoticeCode::PermissionLost]);
+}
+
+#[tokio::test]
+async fn resuming_at_an_app_rate_replays_the_pending_picture() {
+    use rd_protocol::control::VideoRate;
+
+    let desk = Desk::new(Duration::ZERO);
+    let mut viewer = Viewer::watching(desk.clone()).await;
+    viewer
+        .send(HostControlMessage::VideoRate(VideoRate::App {
+            bitrate_bps: 1_000_000,
+            fps: 1,
+        }))
+        .await;
+    viewer.send(HostControlMessage::VideoRequestKeyframe).await;
+    viewer
+        .until("the first frame at 1 fps", is_picture_of(FIRST))
+        .await;
+
+    // Wait for the viewer loop to take the last picture before pausing it.
+    let tx = desk.captures.lock().unwrap()[0].tx.clone();
+    desk.late_picture(FIRST, 1);
+    drop(
+        tokio::time::timeout(Duration::from_secs(1), tx.reserve_many(tx.max_capacity()))
+            .await
+            .unwrap()
+            .unwrap(),
+    );
+    viewer
+        .send(HostControlMessage::VideoPause { paused: true })
+        .await;
+    viewer
+        .send(HostControlMessage::VideoPause { paused: false })
+        .await;
+    viewer
+        .until("the resumed picture", is_picture_of(FIRST))
+        .await;
+    assert_eq!(
+        viewer.seen.last(),
+        Some(&Seen::Picture(0, true, stamp(FIRST, 0, 1)))
+    );
+}
+
+#[tokio::test]
+async fn app_rate_changes_leave_capture_at_the_preset_fps() {
+    use rd_protocol::control::VideoRate;
+
+    let desk = Desk::new(Duration::ZERO);
+    let mut viewer = Viewer::watching(desk.clone()).await;
+    viewer
+        .send(HostControlMessage::SessionSetQuality {
+            quality: QualityPreset::Auto,
+        })
+        .await;
+    for fps in [60, 30, 24, 15, 0, 15, 24, 30, 60, 15] {
+        viewer
+            .send(HostControlMessage::VideoRate(VideoRate::App {
+                bitrate_bps: 1_000_000,
+                fps,
+            }))
+            .await;
+    }
+    viewer
+        .send(HostControlMessage::SessionSetLocalCursor {
+            local_cursor: false,
+        })
+        .await;
+    viewer
+        .send(HostControlMessage::SessionSetQuality {
+            quality: QualityPreset::Smooth,
+        })
+        .await;
+    // Selecting the current display acknowledges all preceding commands.
+    viewer.select(0).await;
+    viewer
+        .until("the switch", |s| *s == Seen::Switched(0))
+        .await;
+    // Only the two presets, cursor change and display selection update capture.
+    assert_eq!(*desk.capture_updates.lock().unwrap(), [60, 60, 30, 30]);
+}

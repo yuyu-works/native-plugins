@@ -214,14 +214,14 @@ checksum = "985ede7b27e96936c369ba18787c9178af0ef38d130792fc88e936242a7071c4"
 
 [[package]]
 name = "rd-abr"
-version = "1.1.2+2"
+version = "1.1.4"
 dependencies = [
  "rd-protocol",
 ]
 
 [[package]]
 name = "rd-ipc"
-version = "1.1.2+2"
+version = "1.1.4"
 dependencies = [
  "bytes",
  "rd-protocol",
@@ -232,7 +232,7 @@ dependencies = [
 
 [[package]]
 name = "rd-protocol"
-version = "1.1.2+2"
+version = "1.1.4"
 dependencies = [
  "bytes",
  "serde",
@@ -590,7 +590,7 @@ dependencies = [
 
 [[package]]
 name = "yuyu-remote-desktop"
-version = "1.1.2+2"
+version = "1.1.4"
 dependencies = [
  "bytes",
  "fast_image_resize",

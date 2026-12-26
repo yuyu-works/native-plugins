@@ -7,6 +7,7 @@
 
 #![cfg(target_os = "macos")]
 
+use crate::cursor::{CursorImage, CursorState};
 use crate::encoder::{
     resize_bgra_if_needed, AsyncEncodedOutput, EncodeOptions, EncodeSubmitResult, EncodedFrame,
     FrameEncodeMeta, VideoEncoder,
@@ -21,7 +22,7 @@ use rd_protocol::{
 };
 use std::collections::HashMap;
 use std::ffi::{c_char, c_void, CStr};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc as std_mpsc, Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
@@ -83,7 +84,6 @@ extern "C" {
     ) -> *mut c_void;
     fn kettu_rd_macos_capture_reconfigure(
         handle: *mut c_void,
-        display_id: u32,
         width: u32,
         height: u32,
         fps: u32,
@@ -101,6 +101,7 @@ extern "C" {
         out_is_hardware: *mut bool,
     ) -> *mut c_void;
     fn kettu_rd_macos_vt_update_bitrate(handle: *mut c_void, bitrate_bps: u32);
+    fn kettu_rd_macos_vt_update_fps(handle: *mut c_void, fps: u32);
     fn kettu_rd_macos_vt_encode_pixel_buffer(
         handle: *mut c_void,
         pixel_buffer: *mut c_void,
@@ -137,7 +138,10 @@ extern "C" {
         out_y: *mut f64,
         out_visible: *mut bool,
         out_shape: *mut u8,
-    ) -> bool;
+        previous: u64,
+        context: *mut c_void,
+        accept: Option<extern "C" fn(*mut c_void, u8, u8, u8, u8, *const u8, usize) -> bool>,
+    ) -> u64;
     fn kettu_rd_macos_mouse_move(
         display_id: u32,
         norm_x: f64,
@@ -160,6 +164,7 @@ extern "C" {
         norm_x: f64,
         norm_y: f64,
         modifier_flags: u64,
+        click_state: u8,
     ) -> bool;
     fn kettu_rd_macos_wheel(
         display_id: u32,
@@ -423,15 +428,27 @@ impl VideoToolboxH264Encoder {
 
 impl Drop for VideoToolboxH264Encoder {
     fn drop(&mut self) {
-        // Destroy VTCompressionSession FIRST (`VTCompressionSessionInvalidate` drains all active
-        // callbacks before returning), THEN drop `ctx_ptr`.
+        // Fence callbacks and invalidate VTCompressionSession FIRST (while VTH264Encoder is still
+        // strongly retained outside `deinit`), guaranteeing no further callbacks can access
+        // `ctx_ptr`, THEN reclaim `ctx_ptr` and release any un-emitted async in-flight slots.
         if !self.handle.is_null() {
             unsafe { kettu_rd_macos_vt_destroy(self.handle) };
             self.handle = std::ptr::null_mut();
         }
         if !self.ctx_ptr.is_null() {
-            unsafe { drop(Box::from_raw(self.ctx_ptr)) };
+            let ctx = unsafe { Box::from_raw(self.ctx_ptr) };
             self.ctx_ptr = std::ptr::null_mut();
+            if let VtOutputSink::Async { tx, pending_meta } = &ctx.sink {
+                let mut guard = pending_meta.lock().unwrap_or_else(|e| e.into_inner());
+                let now = Instant::now();
+                for (_, meta) in guard.drain() {
+                    let _ = tx.send(AsyncEncodedOutput {
+                        frame: None,
+                        meta,
+                        encoded_at: now,
+                    });
+                }
+            }
         }
     }
 }
@@ -443,6 +460,10 @@ impl VideoEncoder for VideoToolboxH264Encoder {
 
     fn dimensions(&self) -> (u32, u32) {
         (self.width, self.height)
+    }
+
+    fn update_fps(&mut self, fps: u32) {
+        unsafe { kettu_rd_macos_vt_update_fps(self.handle, fps) };
     }
 
     fn update_bitrate(&mut self, bitrate_bps: u32) {
@@ -680,13 +701,13 @@ struct MacOsCaptureStream {
     handle: *mut c_void,
     ctx_ptr: *mut CaptureCallbackCtx,
     cursor_stop: Arc<AtomicBool>,
-    cursor_display_id: Arc<AtomicU32>,
     cursor_enabled: Arc<AtomicBool>,
 }
 
 unsafe impl Send for MacOsCaptureStream {}
 
 struct CaptureCallbackCtx {
+    display_id: u32,
     tx: mpsc::Sender<CaptureEvent>,
 }
 
@@ -729,6 +750,7 @@ extern "C" fn capture_trampoline(
         _ => None,
     };
     let frame = Arc::new(CapturedFrame {
+        display_id: ctx.display_id,
         backing: FrameBacking::MacPixelBuffer(pb),
         width,
         height,
@@ -744,19 +766,16 @@ extern "C" fn capture_trampoline(
 impl CaptureStream for MacOsCaptureStream {
     fn reconfigure(
         &mut self,
-        display_id: u32,
         width: u32,
         height: u32,
         fps: u32,
         local_cursor: bool,
     ) -> Result<(), String> {
-        self.cursor_display_id.store(display_id, Ordering::Relaxed);
         self.cursor_enabled.store(local_cursor, Ordering::Relaxed);
         let shows_cursor = !local_cursor;
         let ok = unsafe {
             kettu_rd_macos_capture_reconfigure(
                 self.handle,
-                display_id,
                 width,
                 height,
                 fps,
@@ -839,19 +858,58 @@ fn shape_from_u8(v: u8) -> CursorShape {
     }
 }
 
-fn query_macos_cursor(display_id: u32) -> Option<(f64, f64, bool, CursorShape)> {
-    let mut x = 0.0;
-    let mut y = 0.0;
-    let mut visible = true;
-    let mut shape = 0u8;
-    let ok = unsafe {
-        kettu_rd_macos_cursor_state(display_id, &mut x, &mut y, &mut visible, &mut shape)
-    };
-    if ok {
-        Some((x, y, visible, shape_from_u8(shape)))
-    } else {
-        None
+extern "C" fn accept_cursor_png(
+    context: *mut c_void,
+    width: u8,
+    height: u8,
+    hot_x: u8,
+    hot_y: u8,
+    bytes: *const u8,
+    len: usize,
+) -> bool {
+    // The bridge lends the bytes and calls back synchronously before the query returns.
+    let out = unsafe { &mut *context.cast::<Option<Arc<CursorImage>>>() };
+    let png = unsafe { std::slice::from_raw_parts(bytes, len) };
+    *out = CursorImage::from_png(width, height, hot_x, hot_y, png);
+    out.is_some()
+}
+
+fn query_macos_cursor(display_id: u32, images: bool) -> CursorState {
+    // Both the capture and input threads can poll. Each keeps the last bridge revision
+    // for which it has already accepted (or rejected) an image.
+    thread_local! {
+        static LAST_IMAGE: std::cell::RefCell<(u64, Option<Arc<CursorImage>>)> =
+            const { std::cell::RefCell::new((0, None)) };
     }
+    LAST_IMAGE.with_borrow_mut(|last| {
+        let mut x = 0.0;
+        let mut y = 0.0;
+        let mut visible = true;
+        let mut shape = 0u8;
+        let mut image: Option<Arc<CursorImage>> = None;
+        let revision = unsafe {
+            kettu_rd_macos_cursor_state(
+                display_id,
+                &mut x,
+                &mut y,
+                &mut visible,
+                &mut shape,
+                last.0,
+                std::ptr::from_mut(&mut image).cast(),
+                if images { Some(accept_cursor_png) } else { None },
+            )
+        };
+        if revision != last.0 {
+            *last = (revision, image);
+        }
+        CursorState {
+            x,
+            y,
+            visible,
+            shape: shape_from_u8(shape),
+            image: last.1.clone(),
+        }
+    })
 }
 
 impl PlatformBackend for MacOsBackend {
@@ -895,13 +953,14 @@ impl PlatformBackend for MacOsBackend {
         height: u32,
         fps: u32,
         local_cursor: bool,
+        cursor_images: bool,
     ) -> Result<(Box<dyn CaptureStream>, mpsc::Receiver<CaptureEvent>), String> {
         if !unsafe { kettu_rd_macos_check_screen_recording() } {
             return Err("Screen Recording permission not granted".into());
         }
         let (tx, rx) = mpsc::channel(4);
         let cursor_tx = tx.clone();
-        let ctx_ptr = Box::into_raw(Box::new(CaptureCallbackCtx { tx }));
+        let ctx_ptr = Box::into_raw(Box::new(CaptureCallbackCtx { display_id, tx }));
         let shows_cursor = !local_cursor;
         let handle = unsafe {
             kettu_rd_macos_capture_create(
@@ -920,42 +979,25 @@ impl PlatformBackend for MacOsBackend {
         }
 
         let cursor_stop = Arc::new(AtomicBool::new(false));
-        let cursor_display_id = Arc::new(AtomicU32::new(display_id));
         let cursor_enabled = Arc::new(AtomicBool::new(local_cursor));
 
         // Lightweight cursor monitor emitting deduplicated `cursor.state` updates when
         // local-cursor mode (`showsCursor = false`) is active, even when screen pixels are idle.
         let stop_bg = Arc::clone(&cursor_stop);
-        let did_bg = Arc::clone(&cursor_display_id);
         let en_bg = Arc::clone(&cursor_enabled);
         let _ = std::thread::Builder::new()
             .name("yuyu-rd-macos-cursor".into())
             .spawn(move || {
-                let mut last: Option<(i32, i32, bool, CursorShape)> = None;
+                let mut last = None;
                 while !stop_bg.load(Ordering::Relaxed) {
                     if en_bg.load(Ordering::Relaxed) {
-                        let did = did_bg.load(Ordering::Relaxed);
-                        if let Some((x, y, visible, shape)) = query_macos_cursor(did) {
-                            let key = (
-                                (x * 10_000.0).round() as i32,
-                                (y * 10_000.0).round() as i32,
-                                visible,
-                                shape,
-                            );
-                            if last != Some(key) {
-                                last = Some(key);
-                                if cursor_tx
-                                    .try_send(CaptureEvent::CursorState {
-                                        x,
-                                        y,
-                                        visible,
-                                        shape,
-                                    })
-                                    .is_err()
-                                    && cursor_tx.is_closed()
-                                {
-                                    break;
-                                }
+                        let cursor = query_macos_cursor(display_id, cursor_images);
+                        let key = cursor.key();
+                        if last != Some(key) {
+                            match cursor_tx.try_send(CaptureEvent::CursorState(cursor)) {
+                                Ok(()) => last = Some(key),
+                                Err(mpsc::error::TrySendError::Closed(_)) => break,
+                                Err(mpsc::error::TrySendError::Full(_)) => {}
                             }
                         }
                     } else {
@@ -970,7 +1012,6 @@ impl PlatformBackend for MacOsBackend {
                 handle,
                 ctx_ptr,
                 cursor_stop,
-                cursor_display_id,
                 cursor_enabled,
             }),
             rx,
@@ -1001,7 +1042,8 @@ impl PlatformBackend for MacOsBackend {
     }
 
     fn cursor_state(&self, display_id: u32) -> Option<(f64, f64, bool, CursorShape)> {
-        query_macos_cursor(display_id)
+        let state = query_macos_cursor(display_id, false);
+        Some((state.x, state.y, state.visible, state.shape))
     }
 
     fn release_all_inputs(&self) {
@@ -1010,7 +1052,7 @@ impl PlatformBackend for MacOsBackend {
         for button in buttons {
             // Up, where the pointer is.
             unsafe {
-                kettu_rd_macos_mouse_button(0, button_index(button), 1, false, 0.0, 0.0, 0);
+                kettu_rd_macos_mouse_button(0, button_index(button), 1, false, 0.0, 0.0, 0, 1);
             }
         }
     }
@@ -1020,6 +1062,7 @@ impl PlatformBackend for MacOsBackend {
         display_id: u32,
         event: &RemoteDesktopInputEvent,
         map_primary_modifier: bool,
+        cursor_images: bool,
     ) -> InputResult {
         if !unsafe { kettu_rd_macos_check_accessibility() } {
             return InputResult::PermissionDenied("Accessibility permission not granted".into());
@@ -1044,10 +1087,8 @@ impl PlatformBackend for MacOsBackend {
                 if unsafe {
                     kettu_rd_macos_mouse_move_rel(display_id, *dx, *dy, drag, &mut nx, &mut ny)
                 } {
-                    let (_, _, visible, shape) = self
-                        .cursor_state(display_id)
-                        .unwrap_or((nx, ny, true, CursorShape::Arrow));
-                    InputResult::Ok(Some((nx, ny, visible, shape)))
+                    let cursor = query_macos_cursor(display_id, cursor_images);
+                    InputResult::Ok(Some(CursorState { x: nx, y: ny, ..cursor }))
                 } else {
                     InputResult::Ok(None)
                 }
@@ -1058,6 +1099,7 @@ impl PlatformBackend for MacOsBackend {
                 x,
                 y,
                 modifiers,
+                clicks,
             } => {
                 let act_u8: u8 = match action {
                     MouseButtonAction::Down => 0,
@@ -1065,13 +1107,17 @@ impl PlatformBackend for MacOsBackend {
                     MouseButtonAction::Click => 2,
                     MouseButtonAction::DoubleClick => 3,
                 };
-                let plan =
-                    self.input()
-                        .mouse_button(*button, *action, modifiers, map_primary_modifier);
+                let plan = self.input().mouse_button(
+                    *button,
+                    *action,
+                    modifiers,
+                    map_primary_modifier,
+                    *clicks,
+                );
                 let has_pos = x.is_some() && y.is_some();
                 let nx = x.unwrap_or(0.0).clamp(0.0, 1.0);
                 let ny = y.unwrap_or(0.0).clamp(0.0, 1.0);
-                post_keys(&plan.before);
+                post_keys(&plan.keys.before);
                 let _ = unsafe {
                     kettu_rd_macos_mouse_button(
                         display_id,
@@ -1080,10 +1126,11 @@ impl PlatformBackend for MacOsBackend {
                         has_pos,
                         nx,
                         ny,
-                        plan.flags,
+                        plan.keys.flags,
+                        plan.click_state,
                     )
                 };
-                post_keys(&plan.after);
+                post_keys(&plan.keys.after);
                 InputResult::Ok(None)
             }
             RemoteDesktopInputEvent::Wheel {
@@ -1215,6 +1262,7 @@ mod tests {
         if let Some(mut vt_async) = VideoToolboxH264Encoder::new(w, h, 30, 1_000_000, Some(tx)) {
             for i in 0..10u64 {
                 let frame = CapturedFrame::from_bgra(
+                    1,
                     synthetic_bgra(w, h, i as u32 + 1),
                     w,
                     h,
@@ -1295,5 +1343,205 @@ mod tests {
             }
             drop(vt);
         }
+    }
+
+    #[test]
+    fn macos_videotoolbox_rapid_async_encode_and_immediate_drop_never_crashes() {
+        use std::collections::HashSet;
+
+        // Null-handle teardown must always be a safe no-op.
+        unsafe {
+            kettu_rd_macos_vt_destroy(std::ptr::null_mut());
+            kettu_rd_macos_capture_destroy(std::ptr::null_mut());
+        }
+
+        // Stress-tests tearing down VTH264Encoder while async VideoToolbox frames are actively
+        // in-flight on com.apple.coremedia.sharedRootQueue (reproduces KettuAI/plugins#70).
+        let resolutions = [(640u32, 360u32), (1280u32, 720u32), (320u32, 180u32)];
+        let frames_by_res: Vec<Vec<Arc<CapturedFrame>>> = resolutions
+            .iter()
+            .map(|&(w, h)| {
+                let stride = (w as usize) * 4;
+                (0..6u32)
+                    .map(|tick| {
+                        CapturedFrame::from_bgra(
+                            1,
+                            synthetic_bgra(w, h, tick + 1),
+                            w,
+                            h,
+                            stride,
+                            (tick as u64 + 1) * 33_333,
+                            false,
+                            Some(true),
+                        )
+                    })
+                    .collect()
+            })
+            .collect();
+
+        // 1. Sequential rapid create -> burst async submit -> immediate drop across resolutions.
+        for cycle in 0..40usize {
+            let res_idx = cycle % resolutions.len();
+            let (w, h) = resolutions[res_idx];
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let Some(mut vt) = VideoToolboxH264Encoder::new(w, h, 60, 2_000_000, Some(tx)) else {
+                continue;
+            };
+
+            let mut submitted_ts = HashSet::new();
+            for (i, frame) in frames_by_res[res_idx].iter().enumerate() {
+                if i == 2 {
+                    vt.update_bitrate(1_000_000 + (cycle as u32 % 4) * 500_000);
+                }
+                let meta = FrameEncodeMeta {
+                    width: w,
+                    height: h,
+                    display_index: 0,
+                    timestamp_us: frame.timestamp_us,
+                    cursor_included: false,
+                    emit_config: i == 0,
+                    is_refinement: false,
+                    captured_at: Instant::now(),
+                    encode_started_at: Instant::now(),
+                };
+                if vt
+                    .submit_captured(
+                        frame,
+                        EncodeOptions {
+                            force_keyframe: i == 0,
+                            quality_refine: i == 4,
+                        },
+                        meta,
+                    )
+                    .is_ok()
+                {
+                    submitted_ts.insert(frame.timestamp_us);
+                }
+            }
+
+            // Drop immediately without awaiting callbacks so VTCompressionSessionInvalidate races
+            // directly against in-flight VideoToolbox background encoding threads.
+            drop(vt);
+
+            let mut received_ts = HashSet::new();
+            let mut received_count = 0usize;
+            while let Ok(out) = rx.try_recv() {
+                received_count += 1;
+                assert!(
+                    received_ts.insert(out.meta.timestamp_us),
+                    "cycle {cycle}: duplicate AsyncEncodedOutput for timestamp {}",
+                    out.meta.timestamp_us
+                );
+            }
+            assert_eq!(
+                received_count,
+                submitted_ts.len(),
+                "cycle {cycle}: every submitted async frame must emit exactly one AsyncEncodedOutput so in_flight never leaks"
+            );
+            assert_eq!(received_ts, submitted_ts);
+        }
+
+        // 2. Concurrent multi-threaded create/encode/drop stress across shared CoreMedia queues.
+        let mut handles = Vec::new();
+        for worker in 0..4usize {
+            let w = 640u32;
+            let h = 360u32;
+            let stride = (w as usize) * 4;
+            let frames: Vec<Arc<CapturedFrame>> = (0..5u32)
+                .map(|tick| {
+                    CapturedFrame::from_bgra(
+                        1,
+                        synthetic_bgra(w, h, tick + worker as u32 * 10 + 1),
+                        w,
+                        h,
+                        stride,
+                        (tick as u64 + 1) * 33_333,
+                        false,
+                        Some(true),
+                    )
+                })
+                .collect();
+            handles.push(std::thread::spawn(move || {
+                for cycle in 0..15usize {
+                    let (tx, mut rx) = mpsc::unbounded_channel();
+                    let Some(mut vt) =
+                        VideoToolboxH264Encoder::new(w, h, 60, 1_500_000, Some(tx))
+                    else {
+                        continue;
+                    };
+                    let mut submitted_ts = HashSet::new();
+                    for (i, frame) in frames.iter().enumerate() {
+                        let meta = FrameEncodeMeta {
+                            width: w,
+                            height: h,
+                            display_index: 0,
+                            timestamp_us: frame.timestamp_us,
+                            cursor_included: false,
+                            emit_config: i == 0,
+                            is_refinement: false,
+                            captured_at: Instant::now(),
+                            encode_started_at: Instant::now(),
+                        };
+                        if vt
+                            .submit_captured(
+                                frame,
+                                EncodeOptions {
+                                    force_keyframe: i == 0,
+                                    quality_refine: false,
+                                },
+                                meta,
+                            )
+                            .is_ok()
+                        {
+                            submitted_ts.insert(frame.timestamp_us);
+                        }
+                    }
+                    drop(vt);
+
+                    let mut received_ts = HashSet::new();
+                    let mut received_count = 0usize;
+                    while let Ok(out) = rx.try_recv() {
+                        received_count += 1;
+                        assert!(
+                            received_ts.insert(out.meta.timestamp_us),
+                            "worker {worker} cycle {cycle}: duplicate AsyncEncodedOutput"
+                        );
+                    }
+                    assert_eq!(
+                        received_count,
+                        submitted_ts.len(),
+                        "worker {worker} cycle {cycle}: every submitted async frame must be accounted for on drop"
+                    );
+                    assert_eq!(received_ts, submitted_ts);
+                }
+            }));
+        }
+        for handle in handles {
+            handle.join().expect("concurrent VT teardown worker panicked");
+        }
+
+        // 3. Rapid sync-mode resolution recreate cycles (mimics display switch / ABR reconfigure).
+        for &(w, h) in &resolutions {
+            let stride = (w as usize) * 4;
+            let f1 = synthetic_bgra(w, h, 1);
+            let f2 = synthetic_bgra(w, h, 2);
+            if let Some(mut vt) = VideoToolboxH264Encoder::new(w, h, 30, 1_200_000, None) {
+                let key = vt
+                    .encode_bgra(&f1, w, h, stride, 1_000, true)
+                    .expect("sync keyframe")
+                    .expect("sync keyframe output");
+                assert!(key.is_keyframe);
+                vt.update_bitrate(800_000);
+                let delta = vt
+                    .encode_bgra(&f2, w, h, stride, 34_333, false)
+                    .expect("sync delta")
+                    .expect("sync delta output");
+                assert!(!delta.is_keyframe);
+                drop(vt);
+            }
+        }
+
+        // Brief settle window ensuring no stray async callback accesses freed Rust contexts.
+        std::thread::sleep(Duration::from_millis(50));
     }
 }

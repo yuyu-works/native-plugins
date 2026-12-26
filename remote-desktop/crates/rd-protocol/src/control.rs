@@ -1,7 +1,7 @@
 //! `rd/control` bidirectional length-prefixed UTF-8 JSON protocol messages.
 
 use bytes::{BufMut, Bytes, BytesMut};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::fmt;
 
 /// 4-byte Big-Endian length header for `rd/control` JSON messages.
@@ -116,6 +116,18 @@ pub enum KeyAction {
     Press,
 }
 
+/// Most clicks in a row a `mouseButton` event can stand for.
+const MAX_CLICKS: u64 = 9;
+
+/// Takes a count it cannot use for none at all, so that the click itself still arrives.
+fn deserialize_clicks<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<u8>, D::Error> {
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(value
+        .as_u64()
+        .filter(|clicks| (1..=MAX_CLICKS).contains(clicks))
+        .map(|clicks| clicks as u8))
+}
+
 /// All 6 remote desktop input event variants.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
@@ -134,6 +146,13 @@ pub enum RemoteDesktopInputEvent {
         y: Option<f64>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         modifiers: Vec<ModifierKey>,
+        /// Which click in a row this is, from 1 to 9. Not used with `DoubleClick`.
+        #[serde(
+            default,
+            deserialize_with = "deserialize_clicks",
+            skip_serializing_if = "Option::is_none"
+        )]
+        clicks: Option<u8>,
     },
     #[serde(rename_all = "camelCase")]
     Wheel {
@@ -160,8 +179,22 @@ pub enum RemoteDesktopInputEvent {
 #[serde(rename_all = "snake_case")]
 pub enum NoticeCode {
     UipiBlocked,
+    /// Ends `UipiBlocked`: an ordinary window is in the foreground again.
+    UipiCleared,
     PermissionLost,
     EncoderFallback,
+    /// A screen saver hides the desktop, and this viewer may not close it because it only views.
+    ScreenSaverViewOnly,
+    /// A screen saver hides the desktop and asks for a sign-in when it ends.
+    ScreenSaverProtected,
+    /// A screen saver hides the desktop and could not be closed.
+    ScreenSaverActive,
+    /// Ends the three screen saver notices above.
+    ScreenSaverCleared,
+    /// The display this viewer looks at gives no picture yet. Its capture is being set up again.
+    DisplayWaiting,
+    /// Ends `DisplayWaiting`: the display gave a picture.
+    DisplayReady,
 }
 
 /// Cumulative IDR keyframe generation counts broken down by cause.
@@ -204,6 +237,44 @@ fn default_local_cursor() -> bool {
     true
 }
 
+/// Both rate fields set the rate. Omitting both restores automatic control.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(untagged)]
+pub enum VideoRate {
+    App {
+        #[serde(rename = "bitrateBps")]
+        bitrate_bps: u32,
+        fps: u32,
+    },
+    Automatic {},
+}
+
+impl<'de> Deserialize<'de> for VideoRate {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        // Only a missing field may default to None. Even null must fail if present.
+        fn present<'a, D: Deserializer<'a>>(d: D) -> Result<Option<u32>, D::Error> {
+            u32::deserialize(d).map(Some)
+        }
+
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Fields {
+            #[serde(default, deserialize_with = "present")]
+            bitrate_bps: Option<u32>,
+            #[serde(default, deserialize_with = "present")]
+            fps: Option<u32>,
+        }
+
+        let fields = Fields::deserialize(deserializer)?;
+        match (fields.bitrate_bps, fields.fps) {
+            (Some(bitrate_bps), Some(fps)) => Ok(Self::App { bitrate_bps, fps }),
+            (None, None) => Ok(Self::Automatic {}),
+            (Some(_), None) => Err(serde::de::Error::missing_field("fps")),
+            (None, Some(_)) => Err(serde::de::Error::missing_field("bitrateBps")),
+        }
+    }
+}
+
 /// Messages sent from the Yuyu Code Host to the plugin over `rd/control`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type")]
@@ -223,6 +294,8 @@ pub enum HostControlMessage {
         map_primary_modifier: bool,
         #[serde(default = "default_local_cursor")]
         local_cursor: bool,
+        #[serde(default)]
+        cursor_images: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         transport_hint: Option<TransportHint>,
     },
@@ -238,6 +311,8 @@ pub enum HostControlMessage {
     SessionSetLocalCursor { local_cursor: bool },
     #[serde(rename = "video.pause", rename_all = "camelCase")]
     VideoPause { paused: bool },
+    #[serde(rename = "video.rate")]
+    VideoRate(VideoRate),
     #[serde(rename = "video.requestKeyframe")]
     VideoRequestKeyframe,
     #[serde(rename = "video.ack", rename_all = "camelCase")]
@@ -283,6 +358,17 @@ pub enum PluginControlMessage {
         y: f64,
         visible: bool,
         shape: CursorShape,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        image: Option<String>,
+    },
+    #[serde(rename = "cursor.image", rename_all = "camelCase")]
+    CursorImage {
+        id: String,
+        width: u8,
+        height: u8,
+        hot_x: u8,
+        hot_y: u8,
+        png: String,
     },
     #[serde(rename = "notice", rename_all = "camelCase")]
     Notice { code: NoticeCode, message: String },
@@ -432,6 +518,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn cursor_images_require_an_explicit_opt_in() {
+        for flag in [None, Some(false), Some(true)] {
+            let mut wire = serde_json::json!({"type":"session.start","viewerId":"v"});
+            if let Some(value) = flag {
+                wire["cursorImages"] = value.into();
+            }
+            let start: HostControlMessage = serde_json::from_value(wire).unwrap();
+            let parsed = serde_json::to_value(start).unwrap();
+            assert_eq!(parsed["cursorImages"].as_bool().unwrap_or(false), flag == Some(true));
+        }
+    }
+
+    #[test]
+    fn custom_cursor_messages_keep_the_legacy_shape() {
+        for wire in [
+            serde_json::json!({"type":"cursor.state","x":0.25,"y":0.5,"visible":true,
+                               "shape":"pointingHand"}),
+            serde_json::json!({"type":"cursor.state","x":0.25,"y":0.5,"visible":true,
+                               "shape":"pointingHand","image":"0123456789abcdef"}),
+            serde_json::json!({"type":"cursor.image","id":"0123456789abcdef","width":32,
+                               "height":24,"hotX":5,"hotY":7,"png":"AQID"}),
+        ] {
+            let msg: PluginControlMessage = serde_json::from_value(wire.clone()).unwrap();
+            let bytes = encode_control_message(&msg).unwrap();
+            assert_eq!(serde_json::from_slice::<serde_json::Value>(&bytes[4..]).unwrap(), wire);
+        }
+    }
+
+    #[test]
     fn round_trips_all_host_and_plugin_control_messages() {
         let host_msgs = vec![
             HostControlMessage::SessionStart {
@@ -442,6 +557,7 @@ mod tests {
                 display_index: 0,
                 map_primary_modifier: true,
                 local_cursor: true,
+                cursor_images: false,
                 transport_hint: Some(TransportHint::Direct),
             },
             HostControlMessage::SessionStart {
@@ -452,6 +568,7 @@ mod tests {
                 display_index: 0,
                 map_primary_modifier: false,
                 local_cursor: true,
+                cursor_images: false,
                 transport_hint: Some(TransportHint::P2p),
             },
             HostControlMessage::SessionStart {
@@ -462,6 +579,7 @@ mod tests {
                 display_index: 0,
                 map_primary_modifier: true,
                 local_cursor: false,
+                cursor_images: false,
                 transport_hint: Some(TransportHint::Relay),
             },
             HostControlMessage::SessionSetMode { mode: SessionMode::View },
@@ -490,6 +608,17 @@ mod tests {
                     x: Some(0.5),
                     y: Some(0.5),
                     modifiers: vec![ModifierKey::Meta, ModifierKey::Shift],
+                    clicks: None,
+                },
+            },
+            HostControlMessage::Input {
+                event: RemoteDesktopInputEvent::MouseButton {
+                    button: MouseButton::Left,
+                    action: MouseButtonAction::Click,
+                    x: Some(0.5),
+                    y: Some(0.5),
+                    modifiers: vec![],
+                    clicks: Some(3),
                 },
             },
             HostControlMessage::Input {
@@ -552,6 +681,7 @@ mod tests {
                 y: 0.5,
                 visible: true,
                 shape: CursorShape::PointingHand,
+                image: None,
             },
             PluginControlMessage::Notice {
                 code: NoticeCode::UipiBlocked,
@@ -642,6 +772,31 @@ mod tests {
     }
 
     #[test]
+    fn a_click_count_it_cannot_use_leaves_the_click() {
+        let clicks_of = |field: &str| {
+            let body = format!(
+                r#"{{"type":"input","event":{{"kind":"mouseButton","button":"left","action":"down"{field}}}}}"#
+            );
+            let decoded = ControlMessageDecoder::new()
+                .push::<HostControlMessage>(&framed(&body))
+                .expect("decode");
+            match decoded.as_slice() {
+                [HostControlMessage::Input {
+                    event: RemoteDesktopInputEvent::MouseButton { clicks, .. },
+                }] => *clicks,
+                other => panic!("{field}: {other:?}"),
+            }
+        };
+        for clicks in 1..=9 {
+            assert_eq!(clicks_of(&format!(r#","clicks":{clicks}"#)), Some(clicks));
+        }
+        assert_eq!(clicks_of(""), None);
+        for value in ["0", "10", "-1", "300", "1.5", "null", "true", r#""2""#, "[2]", "{}"] {
+            assert_eq!(clicks_of(&format!(r#","clicks":{value}"#)), None, "{value}");
+        }
+    }
+
+    #[test]
     fn fails_on_what_may_not_be_skipped_and_what_is_no_message() {
         let unknown = framed(r#"{"type":"session.start","viewerId":"v","codec":"av9"}"#);
         let mut decoder = ControlMessageDecoder::new();
@@ -704,6 +859,7 @@ mod tests {
             legacy_start,
             HostControlMessage::SessionStart {
                 local_cursor: true,
+                cursor_images: false,
                 transport_hint: None,
                 ..
             }
@@ -723,6 +879,7 @@ mod tests {
                 display_index: 0,
                 map_primary_modifier: true,
                 local_cursor: true,
+                cursor_images: false,
                 transport_hint: Some(hint),
             };
             let json = serde_json::to_value(&msg).unwrap();
