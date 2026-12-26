@@ -1,7 +1,7 @@
 {
   "id": "sh.kettu.remote-desktop",
   "name": "Remote Desktop",
-  "version": "1.1.2+2",
+  "version": "1.1.4",
   "publisher": "@yuyu-works",
   "official": true,
   "runtimeTier": 3,
@@ -43,7 +43,7 @@
     }
   },
   "releaseNotes": {
-    "en": "When you control a Mac, a shortcut no longer leaves Command held down, so the typing and clicks after it work as usual. Control+Up opens Mission Control. Keys and mouse buttons are released when you disconnect, leave or become read-only. On a Mac, the plugin no longer quits now and then when the quality changes or you leave. The picture is smoother on connections with a long delay.",
-    "zh-CN": "控制 Mac 时，发完快捷键 ⌘ 不会再一直按着，之后的打字和点击都正常。⌃↑ 能打开调度中心。断开、退出或变成只读时，按着的键和鼠标按键都会松开。换画质或离开桌面时，Mac 上的插件不会再偶尔退出。线路延迟高时，画面更流畅。"
+    "en": "When you control a Mac from Yuyu Code 0.2.15 or later, the pointer changes shape more reliably, showing a hand over links or a text cursor over text. When both computers run Yuyu Code 0.2.15 or later, you can also see custom pointers set by Windows apps. When you control a Mac, a shortcut no longer leaves Command held down, so the typing and clicks after it work as usual. Control+Up opens Mission Control. Keys and mouse buttons are released when you disconnect, leave or become read-only. On a Mac, the plugin no longer quits now and then when the quality changes, the display switches or you leave, and screen capture that starts too late is stopped instead of running on. The picture is smoother on connections with a long delay. On Windows, a screen saver no longer keeps the picture away: when you connect with control, Remote Desktop closes a screen saver that does not ask for a sign-in, and otherwise tells you why there is no picture. The warning that an administrator window blocks your input goes away once an ordinary window is in front again. After you switch displays, you no longer see a picture of the display before. On a Mac without a hardware video encoder, such as a Mac in a virtual machine, the picture now appears. Before, the connection was made but the screen stayed empty.",
+    "zh-CN": "用鱼鱼 Code 0.2.15 或更新的版本控制 Mac 时，鼠标指针能更准确地跟着那边变形状，比如链接上的小手、文字上的光标。控制 Windows 时，如果两台电脑都用鱼鱼 Code 0.2.15 或更新的版本，也能看到应用设置的自定义鼠标指针。控制 Mac 时，发完快捷键 ⌘ 不会再一直按着，之后的打字和点击都正常。⌃↑ 能打开调度中心。断开、退出或变成只读时，按着的键和鼠标按键都会松开。换画质、切换显示器或离开桌面时，Mac 上的插件不会再偶尔退出；启动太慢的录屏会停掉，不会一直在后台录。线路延迟高时，画面更流畅。Windows 上，屏保不再一直挡住画面：以可控制的方式连接时，会关掉不要求登录的屏保；关不掉时会说明为什么没有画面。管理员窗口挡住输入的提示，会在普通窗口回到最前面后消失。切换显示器后，不会再看到上一台显示器的画面。没有硬件视频编码器的 Mac（例如虚拟机里的 Mac）现在能正常显示画面。之前能连上，但屏幕一直是空的。"
   }
 }

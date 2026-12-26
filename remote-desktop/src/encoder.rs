@@ -87,6 +87,7 @@ pub trait VideoEncoder: Send {
     fn is_hardware(&self) -> bool;
     fn dimensions(&self) -> (u32, u32);
     fn update_bitrate(&mut self, bitrate_bps: u32);
+    fn update_fps(&mut self, _fps: u32) {}
 
     #[allow(dead_code)]
     fn encode_bgra(
@@ -275,6 +276,29 @@ impl VideoEncoder for OpenH264Encoder {
 
     fn dimensions(&self) -> (u32, u32) {
         (self.width, self.height)
+    }
+
+    fn update_fps(&mut self, fps: u32) {
+        if self.fps == fps {
+            return;
+        }
+        if !self.encoded_any {
+            if let Ok(fresh) = build_openh264_instance(fps, self.bitrate_bps) {
+                self.encoder = fresh;
+                self.fps = fps;
+            }
+            return;
+        }
+        let mut rate = fps as f32;
+        let result = unsafe {
+            self.encoder.raw_api().set_option(
+                openh264_sys2::ENCODER_OPTION_FRAME_RATE,
+                (&mut rate as *mut f32).cast::<c_void>(),
+            )
+        };
+        if result == 0 {
+            self.fps = fps;
+        }
     }
 
     fn update_bitrate(&mut self, bitrate_bps: u32) {

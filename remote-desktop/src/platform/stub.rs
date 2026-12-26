@@ -44,6 +44,7 @@ impl PlatformBackend for StubBackend {
         _height: u32,
         _fps: u32,
         _local_cursor: bool,
+        _cursor_images: bool,
     ) -> Result<(Box<dyn CaptureStream>, mpsc::Receiver<CaptureEvent>), String> {
         Err("Native desktop capture is not supported on this platform yet".into())
     }
@@ -59,6 +60,7 @@ impl PlatformBackend for StubBackend {
         _display_id: u32,
         _event: &RemoteDesktopInputEvent,
         _map_primary_modifier: bool,
+        _cursor_images: bool,
     ) -> InputResult {
         InputResult::PermissionDenied("Input injection is not supported on this platform".into())
     }

@@ -5,9 +5,10 @@
 
 import { execFileSync } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
 
 /**
  * @param {string} output
@@ -221,7 +222,21 @@ function signAndNotarizeTarget(targetPath, env) {
   }
 }
 
-if (import.meta.main) {
+/**
+ * Whether Node was started with this file. `import.meta.main` only exists since Node 22.18 and
+ * 24.2, so older versions compare the real paths, which also covers a symlinked script.
+ */
+function isEntryPoint() {
+  if (typeof import.meta.main === 'boolean') return import.meta.main
+  if (!process.argv[1]) return false
+  try {
+    return realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url))
+  } catch {
+    return false
+  }
+}
+
+if (isEntryPoint()) {
   try {
     const { binaryPath, metaPath } = parseArgs(process.argv.slice(2))
     const meta = signAndNotarizeTarget(binaryPath, process.env)

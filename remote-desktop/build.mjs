@@ -16,6 +16,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
   renameSync,
   rmSync,
   writeFileSync,
@@ -265,6 +266,20 @@ async function main() {
   return 0
 }
 
-if (import.meta.main) {
+/**
+ * Whether Node was started with this file. `import.meta.main` only exists since Node 22.18 and
+ * 24.2, so older versions compare the real paths, which also covers a symlinked script.
+ */
+function isEntryPoint() {
+  if (typeof import.meta.main === 'boolean') return import.meta.main
+  if (!process.argv[1]) return false
+  try {
+    return realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url))
+  } catch {
+    return false
+  }
+}
+
+if (isEntryPoint()) {
   process.exitCode = await main()
 }

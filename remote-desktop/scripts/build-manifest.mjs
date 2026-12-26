@@ -7,7 +7,7 @@
 //   - Channel manifest signature: sign("kettu-native-plugin-channel-v1\n" + canonicalJson(unsigned), UPDATE_SIGNING_KEY)
 
 import { createHash, createPrivateKey, createPublicKey, sign, verify } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs'
 import { dirname, parse, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { releasePublicKey, signingLabel } from '../../release-key.mjs'
@@ -286,7 +286,21 @@ function parseArgs(argv) {
   return out
 }
 
-if (import.meta.main) {
+/**
+ * Whether Node was started with this file. `import.meta.main` only exists since Node 22.18 and
+ * 24.2, so older versions compare the real paths, which also covers a symlinked script.
+ */
+function isEntryPoint() {
+  if (typeof import.meta.main === 'boolean') return import.meta.main
+  if (!process.argv[1]) return false
+  try {
+    return realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url))
+  } catch {
+    return false
+  }
+}
+
+if (isEntryPoint()) {
   try {
     const args = parseArgs(process.argv.slice(2))
     /** @type {PlatformBinarySpec[]} */

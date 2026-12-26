@@ -132,12 +132,39 @@ struct DeliverySample {
     bytes: u32,
 }
 
+/// Keep fractional bits across frequent rate changes. Debt has units of bits times
+/// nanoseconds, so draining it requires only elapsed nanoseconds times bits/second.
+#[derive(Debug, Clone, Copy)]
+struct AppRate {
+    bitrate_bps: u32,
+    fps: u32,
+    debt: u128,
+    updated: Instant,
+}
+
+impl AppRate {
+    fn drain(&mut self, now: Instant, bps: u32) {
+        let elapsed = now.saturating_duration_since(self.updated).as_nanos();
+        self.debt = self.debt.saturating_sub(elapsed * u128::from(bps));
+        self.updated = now;
+    }
+
+    fn deadline(&self, bps: u32) -> Option<Instant> {
+        let bps = u128::from(bps);
+        let excess = self.debt.saturating_sub(60_000_000 * bps);
+        (excess > 0).then(|| self.updated + Duration::from_nanos(excess.div_ceil(bps) as u64))
+    }
+}
+
 /// Per-viewer adaptive bitrate, queueing-delay BWE, and IDR recovery state machine.
 #[derive(Debug)]
 pub struct AbrController {
     profile: QualityProfile,
     transport_hint: Option<TransportHint>,
     paused: bool,
+    /// Uncapped request, so switching quality can raise the limits again.
+    app_rate: Option<AppRate>,
+    sent_at_auto_rate: bool,
     estimated_bwe_bps: f64,
     target_bitrate_bps: u32,
     target_fps: u32,
@@ -185,6 +212,8 @@ impl AbrController {
             profile,
             transport_hint: transport,
             paused: false,
+            app_rate: None,
+            sent_at_auto_rate: false,
             estimated_bwe_bps: initial_bwe,
             target_bitrate_bps: profile.initial_bitrate_bps,
             target_fps: profile.target_fps,
@@ -230,15 +259,78 @@ impl AbrController {
     }
 
     pub fn target_bitrate_bps(&self) -> u32 {
-        self.target_bitrate_bps
+        self.app_rate.map_or(self.target_bitrate_bps, |rate| {
+            rate.bitrate_bps.clamp(200_000, self.profile.max_bitrate_bps)
+        })
     }
 
     pub fn estimated_bandwidth_bps(&self) -> u32 {
+        if self.app_controls_rate() {
+            return self.target_bitrate_bps();
+        }
         self.estimated_bwe_bps.round().max(0.0) as u32
     }
 
     pub fn target_fps(&self) -> u32 {
-        self.target_fps
+        self.app_rate.map_or(self.target_fps, |rate| rate.fps.min(self.profile.target_fps))
+    }
+
+    pub fn app_controls_rate(&self) -> bool {
+        self.app_rate.is_some()
+    }
+
+    pub fn set_video_rate(&mut self, rate: Option<(u32, u32)>, now: Instant) {
+        if self.app_controls_rate() != rate.is_some() {
+            if rate.is_none() {
+                // The automatic target and estimate stay frozen while the app sets the rate.
+                // Without a previous automatic send, start no faster than the last app rate.
+                if !self.sent_at_auto_rate {
+                    self.target_bitrate_bps = self.target_bitrate_bps().min(self.profile.initial_bitrate_bps);
+                    self.estimated_bwe_bps = f64::from(self.target_bitrate_bps) / TARGET_BWE_UTILIZATION;
+                }
+                self.last_bitrate_step_at = now;
+            }
+            self.reset_network_samples();
+        }
+        self.drain_debt(now);
+        self.app_rate = rate.map(|(bitrate_bps, fps)| AppRate {
+            bitrate_bps,
+            fps,
+            debt: self.app_rate.map_or(0, |previous| previous.debt),
+            updated: now,
+        });
+    }
+
+    fn reset_network_samples(&mut self) {
+        self.in_flight.clear();
+        self.in_flight_bytes = 0;
+        self.opened_frames = MIN_IN_FLIGHT_FRAMES;
+        self.healthy_acks_streak = 0;
+        self.ewma_rtt_ms = 0.0;
+        self.min_rtt_ms = 0.0;
+        self.base_rtt_ms = 0.0;
+        self.queue_delay_ms = 0.0;
+        self.rtt_window.clear();
+        self.recent_queue_delays.clear();
+        self.delivery_window.clear();
+        // Ignore late feedback about pictures from the previous controller.
+        self.last_acked_seq = self.next_seq.saturating_sub(1);
+    }
+
+    fn drain_debt(&mut self, now: Instant) {
+        let bps = self.target_bitrate_bps();
+        if let Some(rate) = &mut self.app_rate {
+            rate.drain(now, bps);
+        }
+    }
+
+    /// Earliest time a new picture fits within 60 ms of outstanding video.
+    pub fn pacing_deadline(&self) -> Option<Instant> {
+        if self.pending_idr_reason == Some(IdrReason::ViewerRequest) {
+            // A delta already in the encoder can finish after the request.
+            return None;
+        }
+        self.app_rate?.deadline(self.target_bitrate_bps())
     }
 
     pub fn recommended_max_height(&self) -> Option<u32> {
@@ -246,7 +338,7 @@ impl AbrController {
     }
 
     pub fn frame_interval(&self) -> Duration {
-        let fps = self.target_fps.max(1) as u64;
+        let fps = self.target_fps().max(1) as u64;
         Duration::from_micros(1_000_000 / fps)
     }
 
@@ -298,6 +390,9 @@ impl AbrController {
 
     /// Computes the byte-level in-flight window: `BWE * (min_rtt + 40 ms)`, clamped above a safe floor.
     pub fn in_flight_byte_budget(&self) -> u32 {
+        if self.app_controls_rate() {
+            return 0;
+        }
         let base_rtt_ms = if self.min_rtt_ms > 0.0 && self.min_rtt_ms.is_finite() {
             self.min_rtt_ms
         } else {
@@ -313,7 +408,7 @@ impl AbrController {
     }
 
     pub fn is_paused(&self) -> bool {
-        self.paused
+        self.paused || self.target_fps() == 0
     }
 
     pub fn min_rtt_ms(&self) -> f64 {
@@ -334,9 +429,12 @@ impl AbrController {
     /// Updates quality preset while preserving `transport_hint`, resetting target
     /// bitrate/FPS/decode-cap and requesting fresh config + IDR.
     pub fn set_preset(&mut self, preset: QualityPreset) {
+        self.drain_debt(Instant::now());
         self.profile = preset_profile_for(preset, self.transport_hint);
-        self.estimated_bwe_bps = (self.profile.initial_bitrate_bps as f64) / TARGET_BWE_UTILIZATION;
-        self.target_bitrate_bps = self.profile.initial_bitrate_bps;
+        if !self.app_controls_rate() {
+            self.estimated_bwe_bps = f64::from(self.profile.initial_bitrate_bps) / TARGET_BWE_UTILIZATION;
+            self.target_bitrate_bps = self.profile.initial_bitrate_bps;
+        }
         self.target_fps = self.profile.target_fps;
         self.jpeg_quality = self.profile.jpeg_quality;
         self.decode_max_height_cap = None;
@@ -372,6 +470,11 @@ impl AbrController {
 
     /// Schedules an immediate keyframe with an explicit diagnostic reason.
     pub fn request_keyframe_with_reason(&mut self, with_config: bool, reason: IdrReason) {
+        if reason == IdrReason::ViewerRequest {
+            if let Some(rate) = &mut self.app_rate {
+                rate.debt = 0;
+            }
+        }
         if self.pending_idr_reason.is_none() || matches!(reason, IdrReason::Reconfigure | IdrReason::Initial) {
             self.pending_idr_reason = Some(reason);
         }
@@ -385,16 +488,18 @@ impl AbrController {
     /// state while the viewer never received this frame, the next frame MUST be an IDR keyframe.
     pub fn on_post_encode_drop(&mut self, now: Instant) {
         self.dropped_frames += 1;
-        self.healthy_acks_streak = 0;
         self.pending_idr_reason = Some(IdrReason::PostEncodeDrop);
-        self.step_down_on_congestion(now, None);
+        if !self.app_controls_rate() {
+            self.healthy_acks_streak = 0;
+            self.step_down_on_congestion(now, None);
+        }
     }
 
     /// Evaluates whether a dirty captured frame should be encoded right now or dropped pre-encode.
     ///
     /// Pre-encode drops NEVER set `force_keyframe` because the encoder never sees the skipped frame.
     pub fn on_dirty_frame(&mut self, now: Instant) -> FrameDecision {
-        if self.paused {
+        if self.is_paused() || self.pacing_deadline().is_some_and(|due| now < due) {
             return FrameDecision::Drop;
         }
 
@@ -419,7 +524,7 @@ impl AbrController {
         FrameDecision::Encode {
             force_keyframe,
             emit_config,
-            bitrate_bps: self.target_bitrate_bps,
+            bitrate_bps: self.target_bitrate_bps(),
             jpeg_quality: self.jpeg_quality,
             idr_reason,
         }
@@ -435,13 +540,20 @@ impl AbrController {
         emitted_config: bool,
         now: Instant,
     ) {
-        let tracked_bytes = wire_bytes.max(1);
-        self.in_flight.push_back(InFlightEntry {
-            seq,
-            sent_at: now,
-            bytes: tracked_bytes,
-        });
-        self.in_flight_bytes = self.in_flight_bytes.saturating_add(tracked_bytes);
+        let bps = self.target_bitrate_bps();
+        if let Some(rate) = &mut self.app_rate {
+            rate.drain(now, bps);
+            rate.debt += u128::from(wire_bytes) * 8_000_000_000;
+        } else {
+            self.sent_at_auto_rate = true;
+            let tracked_bytes = wire_bytes.max(1);
+            self.in_flight.push_back(InFlightEntry {
+                seq,
+                sent_at: now,
+                bytes: tracked_bytes,
+            });
+            self.in_flight_bytes = self.in_flight_bytes.saturating_add(tracked_bytes);
+        }
         self.sent_frames += 1;
         if was_keyframe {
             if let Some(reason) = self.pending_idr_reason.take() {
@@ -487,6 +599,9 @@ impl AbrController {
     /// Processes a `video.ack { seq, decodeMs?, recvAtUs?, bytes? }` message from the viewer.
     /// Returns `true` if `decode_ms` pressure changed `recommended_max_height()`.
     pub fn on_ack_sample(&mut self, ack: AckSample, now: Instant) -> bool {
+        if self.app_controls_rate() {
+            return self.observe_decode_time(ack.decode_ms, now);
+        }
         if ack.seq <= self.last_acked_seq {
             return false;
         }
@@ -539,22 +654,9 @@ impl AbrController {
             );
         }
 
-        // 1. Decoupled decode pressure: ONLY adjusts resolution cap, NEVER collapses bitrate.
-        let resolution_changed = if let Some(dms) = ack
-            .decode_ms
-            .filter(|v| v.is_finite() && *v >= 0.0)
-        {
-            self.ewma_decode_ms = if self.ewma_decode_ms == 0.0 {
-                dms
-            } else {
-                0.8 * self.ewma_decode_ms + 0.2 * dms
-            };
-            self.update_decode_resolution_cap(now)
-        } else {
-            false
-        };
+        let resolution_changed = self.observe_decode_time(ack.decode_ms, now);
 
-        // 2. Network congestion / BWE adaptation driven strictly by queueing delay + delivery rate.
+        // Network congestion / BWE adaptation driven strictly by queueing delay + delivery rate.
         let delay_trend_ms = self.queue_delay_trend_ms();
         let congested = sample_queue_delay_ms > QUEUE_DELAY_CONGESTION_MS
             || self.queue_delay_ms > QUEUE_DELAY_CONGESTION_MS
@@ -585,6 +687,19 @@ impl AbrController {
         }
 
         resolution_changed
+    }
+
+    fn observe_decode_time(&mut self, decode_ms: Option<f64>, now: Instant) -> bool {
+        if let Some(dms) = decode_ms.filter(|v| v.is_finite() && *v >= 0.0) {
+            self.ewma_decode_ms = if self.ewma_decode_ms == 0.0 {
+                dms
+            } else {
+                0.8 * self.ewma_decode_ms + 0.2 * dms
+            };
+            self.update_decode_resolution_cap(now)
+        } else {
+            false
+        }
     }
 
     fn record_rtt_sample(&mut self, rtt_ms: f64, now: Instant) {
@@ -809,33 +924,16 @@ impl AbrController {
     }
 
     pub fn stats_at(&mut self, now: Instant) -> AbrStats {
-        let keyframes_last_minute = self.keyframes_last_minute(now);
-        AbrStats {
-            preset: self.profile.preset,
-            target_bitrate_bps: self.target_bitrate_bps,
-            estimated_bandwidth_bps: self.estimated_bandwidth_bps(),
-            target_fps: self.target_fps,
-            recommended_max_height: self.decode_max_height_cap,
-            in_flight: self.in_flight.len(),
-            in_flight_bytes: self.in_flight_bytes,
-            in_flight_byte_budget: self.in_flight_byte_budget(),
-            dropped_frames: self.dropped_frames,
-            sent_frames: self.sent_frames,
-            ewma_decode_ms: self.ewma_decode_ms,
-            ewma_rtt_ms: self.ewma_rtt_ms,
-            min_rtt_ms: self.min_rtt_ms,
-            queue_delay_ms: self.queue_delay_ms,
-            keyframes_last_minute,
-            idr_reasons: self.idr_reasons,
-        }
+        self.prune_keyframe_window(now);
+        self.stats()
     }
 
     pub fn stats(&self) -> AbrStats {
         AbrStats {
             preset: self.profile.preset,
-            target_bitrate_bps: self.target_bitrate_bps,
+            target_bitrate_bps: self.target_bitrate_bps(),
             estimated_bandwidth_bps: self.estimated_bandwidth_bps(),
-            target_fps: self.target_fps,
+            target_fps: self.target_fps(),
             recommended_max_height: self.decode_max_height_cap,
             in_flight: self.in_flight.len(),
             in_flight_bytes: self.in_flight_bytes,

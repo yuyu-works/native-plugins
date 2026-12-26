@@ -83,12 +83,23 @@ pub struct MacPlan {
     pub after: Vec<MacKeyEvent>,
 }
 
+/// One `mouseButton` event to post.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MacClickPlan {
+    pub keys: MacPlan,
+    /// Which click in a row its press and its release are. A `DoubleClick` is the first and the
+    /// second, whatever this says.
+    pub click_state: u8,
+}
+
 /// What remote viewers hold on this Mac.
 #[derive(Debug, Default)]
 pub struct MacInput {
     tracker: InputTracker<MacKeys>,
     /// The modifier keys that are down after the events planned so far.
     modifiers: Vec<u16>,
+    /// Which click in a row the buttons that are down were pressed as.
+    pressed_as: Vec<(MouseButton, u8)>,
 }
 
 impl MacInput {
@@ -111,17 +122,46 @@ impl MacInput {
         action: MouseButtonAction,
         modifiers: &[ModifierKey],
         map_primary_modifier: bool,
-    ) -> MacPlan {
+        clicks: Option<u8>,
+    ) -> MacClickPlan {
         let plan = self
             .tracker
             .plan_mouse_button(button, action, modifiers, map_primary_modifier);
         let before = self.with_flags(plan.pre_keys);
         let flags = self.held_flags();
         let after = self.with_flags(plan.post_keys);
-        MacPlan {
-            before,
-            flags,
-            after,
+        MacClickPlan {
+            keys: MacPlan {
+                before,
+                flags,
+                after,
+            },
+            click_state: self.click_state(button, action, clicks),
+        }
+    }
+
+    /// macOS takes the count from the event and does not count itself. A release belongs to the
+    /// press before it, so it repeats that count unless it brings its own.
+    fn click_state(
+        &mut self,
+        button: MouseButton,
+        action: MouseButtonAction,
+        clicks: Option<u8>,
+    ) -> u8 {
+        let pressed_as = self
+            .pressed_as
+            .iter()
+            .position(|(held, _)| *held == button)
+            .map(|at| self.pressed_as.swap_remove(at).1);
+        match action {
+            MouseButtonAction::Down => {
+                let state = clicks.unwrap_or(1);
+                self.pressed_as.push((button, state));
+                state
+            }
+            MouseButtonAction::Up => clicks.or(pressed_as).unwrap_or(1),
+            MouseButtonAction::Click => clicks.unwrap_or(1),
+            MouseButtonAction::DoubleClick => 1,
         }
     }
 
@@ -142,6 +182,7 @@ impl MacInput {
     /// The key events that let go of every key, and the mouse buttons to let go of.
     pub fn release_all(&mut self) -> (Vec<MacKeyEvent>, Vec<MouseButton>) {
         let plan = self.tracker.release_all();
+        self.pressed_as.clear();
         (self.with_flags(plan.key_ups), plan.mouse_ups)
     }
 
@@ -252,7 +293,69 @@ mod tests {
         action: MouseButtonAction,
         modifiers: &[ModifierKey],
     ) -> MacPlan {
-        input.mouse_button(MouseButton::Left, action, modifiers, false)
+        input
+            .mouse_button(MouseButton::Left, action, modifiers, false, None)
+            .keys
+    }
+
+    /// The count of each event, for a row of `(action, clicks)` with the left button.
+    fn click_states(events: &[(MouseButtonAction, Option<u8>)]) -> Vec<u8> {
+        let mut input = MacInput::default();
+        events
+            .iter()
+            .map(|&(action, clicks)| {
+                input
+                    .mouse_button(MouseButton::Left, action, &[], false, clicks)
+                    .click_state
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_click_carries_the_count_the_viewer_gives() {
+        use MouseButtonAction::{Click, Down, Up};
+        assert_eq!(
+            click_states(&[(Click, Some(1)), (Click, Some(2)), (Click, Some(3))]),
+            [1, 2, 3]
+        );
+        // A release without a count is of the press before it, and of no other.
+        assert_eq!(
+            click_states(&[(Down, Some(2)), (Up, None), (Up, None), (Down, None), (Up, None)]),
+            [2, 2, 1, 1, 1]
+        );
+        assert_eq!(click_states(&[(Down, Some(1)), (Up, Some(3))]), [1, 3]);
+    }
+
+    #[test]
+    fn each_button_keeps_its_own_count() {
+        let mut input = MacInput::default();
+        let mut state = |button, action, clicks| {
+            input
+                .mouse_button(button, action, &[], false, clicks)
+                .click_state
+        };
+        state(MouseButton::Left, MouseButtonAction::Down, Some(2));
+        state(MouseButton::Right, MouseButtonAction::Down, Some(1));
+        assert_eq!(state(MouseButton::Left, MouseButtonAction::Up, None), 2);
+        assert_eq!(state(MouseButton::Right, MouseButtonAction::Up, None), 1);
+    }
+
+    // An older app sends a real double click as two presses and a `DoubleClick` on top.
+    #[test]
+    fn clicks_without_a_count_are_all_first_ones() {
+        use MouseButtonAction::{Click, DoubleClick, Down, Up};
+        assert_eq!(
+            click_states(&[
+                (Down, None),
+                (Up, None),
+                (Down, None),
+                (Up, None),
+                (DoubleClick, None),
+                (Click, None),
+                (Click, None),
+            ]),
+            [1; 7]
+        );
     }
 
     #[test]
