@@ -8,6 +8,9 @@
 //! - Non-blocking bounded `try_send` for `video.ack` and graceful frame-only drop on credit timeout
 //! - Zero-copy `Arc<CapturedFrame>` + `Bytes` outbound packet framing and per-frame telemetry
 
+mod display_updates;
+use display_updates::DisplayUpdates;
+
 use crate::capture_feed::{CaptureFeed, CaptureTarget, FeedEvent};
 use crate::cursor::CursorSender;
 use crate::encoder::{
@@ -24,10 +27,10 @@ use rd_abr::{
 use rd_ipc::{BusEvent, OpenPayload, StreamBusHandle, StreamSendError};
 use rd_protocol::control::VideoRate;
 use rd_protocol::{
-    encode_control_message_bytes, encode_video_packet_bytes, ControlMessageDecoder,
-    DisplayInfo, FrameKind, FrameTimingMetrics, HostControlMessage, NoticeCode,
-    PluginControlMessage, QualityPreset, RemoteDesktopInputEvent, SessionMode, TransportHint,
-    VideoCodec, VideoFrameHeader,
+    encode_control_message_bytes, encode_video_packet_bytes, ControlMessageDecoder, DisplayInfo,
+    FrameKind, FrameTimingMetrics, HostControlMessage, NoticeCode, PluginControlMessage,
+    QualityPreset, RemoteDesktopInputEvent, SessionMode, TransportHint, VideoCodec,
+    VideoFrameHeader,
 };
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -71,32 +74,136 @@ enum StreamRole {
     },
 }
 
-/// Shared input routing state updated synchronously by `SessionManager` on mode/display/modifier
-/// control messages so the dedicated input thread never observes stale permissions or displays.
-struct InputRoutingState {
-    mode: SessionMode,
-    displays: Vec<DisplayInfo>,
-    active_display_index: u8,
+/// Keep the same physical display through an index reshuffle. Both ends of
+/// the command queue must make the same choice if that display disappears.
+fn index_after_poll(displays: &[DisplayInfo], previous_id: Option<u32>) -> u8 {
+    displays
+        .iter()
+        .find(|d| Some(d.id) == previous_id)
+        .or_else(|| displays.first())
+        .map_or(0, |d| d.index)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct InputRoute {
+    generation: u64,
+    display_id: u32,
     map_primary_modifier: bool,
 }
 
+struct InputRoutingState {
+    stopped: bool,
+    mode: SessionMode,
+    map_primary_modifier: bool,
+    generation: u64,
+    // The host can select from a poll before it fits in the video queue.
+    latest: Vec<DisplayInfo>,
+    pending_display_id: Option<u32>,
+    // List and selection at the tail of the FIFO, not necessarily on screen.
+    displays: Vec<DisplayInfo>,
+    active_display_index: u8,
+    // Includes a command being applied. A -> B -> A must drain both switches.
+    outstanding: usize,
+    shown_id: Option<u32>,
+}
+
 impl InputRoutingState {
-    fn active_display_id(&self) -> u32 {
+    fn new(
+        mode: SessionMode,
+        displays: Vec<DisplayInfo>,
+        active_display_index: u8,
+        map_primary_modifier: bool,
+    ) -> Self {
+        Self {
+            mode,
+            map_primary_modifier,
+            stopped: false,
+            generation: 0,
+            latest: displays.clone(),
+            pending_display_id: None,
+            shown_id: None,
+            displays,
+            active_display_index,
+            outstanding: 0,
+        }
+    }
+
+    fn active_display_id(&self) -> Option<u32> {
         self.displays
             .iter()
             .find(|d| d.index == self.active_display_index)
-            .or_else(|| self.displays.first())
             .map(|d| d.id)
-            .unwrap_or(1)
+    }
+
+    fn route(&self) -> Option<InputRoute> {
+        if self.stopped
+            || self.mode != SessionMode::Control
+            || self.outstanding != 0
+            || self.pending_display_id.is_some()
+            || self.latest != self.displays
+        {
+            return None;
+        }
+        let display_id = self.shown_id?;
+        (self.active_display_id() == Some(display_id)).then_some(InputRoute {
+            generation: self.generation,
+            display_id,
+            map_primary_modifier: self.map_primary_modifier,
+        })
+    }
+
+    fn invalidate(&mut self, input: &mpsc::Sender<InputTaskCommand>) {
+        self.generation = self.generation.wrapping_add(1);
+        // Wake an idle worker to release held keys/buttons. If full, the
+        // next command already queued will do the same check.
+        let _ = input.try_send(InputTaskCommand::CheckState);
+    }
+
+    fn flush_selection(&mut self, commands: &mpsc::Sender<SessionCommand>) {
+        if self.latest != self.displays {
+            return;
+        }
+        let Some(id) = self.pending_display_id else {
+            return;
+        };
+        let Some(display) = self.displays.iter().find(|d| d.id == id) else {
+            return;
+        };
+        if let Ok(slot) = commands.try_reserve() {
+            self.pending_display_id = None;
+            self.active_display_index = display.index;
+            self.outstanding += 1;
+            slot.send(SessionCommand::Control(
+                HostControlMessage::SessionSelectDisplay {
+                    display_index: display.index,
+                },
+            ));
+        }
+    }
+
+    fn applied(&mut self) {
+        self.outstanding -= 1;
+        self.shown_id = None;
+    }
+
+    // A relative move can still elicit cursor feedback while initial video
+    // credit is missing. Never inject it against an unconfirmed picture.
+    fn initial_cursor_target(&self) -> Option<u32> {
+        if self.stopped || self.mode != SessionMode::Control || self.generation != 0 {
+            return None;
+        }
+        self.active_display_id()
     }
 }
 
 enum InputTaskCommand {
-    Inject(RemoteDesktopInputEvent),
+    #[cfg(test)]
+    Barrier(oneshot::Sender<()>, std::sync::mpsc::Receiver<()>),
+    Inject(InputRoute, RemoteDesktopInputEvent),
+    ReportCursor,
     ReleaseAll,
-    /// Checks whether a reported UIPI restriction is over while no input arrives.
-    CheckRestriction,
-    Stop,
+    /// Recheck held inputs, shutdown and UIPI while no input arrives.
+    CheckState,
 }
 
 enum SessionCommand {
@@ -114,10 +221,47 @@ struct RunningViewer {
     video_stream_id: u32,
 }
 
+// Revoke before draining. A full queue already has a command to wake
+// the worker, so closing one viewer never waits for another queue slot.
+fn stop_input(state: &Mutex<InputRoutingState>, input_tx: &mpsc::Sender<InputTaskCommand>) {
+    let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+    st.stopped = true;
+    st.mode = SessionMode::View;
+    let _ = input_tx.try_send(InputTaskCommand::CheckState);
+}
+
+impl RunningViewer {
+    fn stop(&self) {
+        stop_input(&self.input_state, &self.input_tx);
+        let _ = self.cmd_tx.try_send(SessionCommand::Stop);
+    }
+}
+
 struct PendingViewer {
     control_stream_id: Option<u32>,
     video_stream_id: Option<u32>,
     start_params: Option<StartParams>,
+}
+
+// Platform key and button tracking belongs to the desktop. Serialize handoff,
+// injection and release, including cleanup by a worker that woke up late.
+#[derive(Default)]
+struct InputOwner {
+    current: Option<(Arc<Mutex<InputRoutingState>>, u64)>,
+}
+
+impl InputOwner {
+    fn release(&mut self, backend: &dyn PlatformBackend) {
+        if self.current.take().is_some() {
+            backend.release_all_inputs();
+        }
+    }
+
+    fn owns(&self, viewer: &Arc<Mutex<InputRoutingState>>) -> bool {
+        self.current
+            .as_ref()
+            .is_some_and(|(owner, _)| Arc::ptr_eq(owner, viewer))
+    }
 }
 
 /// Coordinates all concurrent viewer sessions over a single authenticated Stream Bus connection.
@@ -127,6 +271,8 @@ pub struct SessionManager {
     stream_roles: HashMap<u32, StreamRole>,
     pending: HashMap<String, PendingViewer>,
     running: HashMap<String, RunningViewer>,
+    viewers: tokio::task::JoinSet<(String, u32, u32)>,
+    input_owner: Arc<Mutex<InputOwner>>,
     fallback_viewer_seq: u64,
 }
 
@@ -138,7 +284,37 @@ impl SessionManager {
             stream_roles: HashMap::new(),
             pending: HashMap::new(),
             running: HashMap::new(),
+            viewers: tokio::task::JoinSet::new(),
+            input_owner: Arc::default(),
             fallback_viewer_seq: 0,
+        }
+    }
+
+    // Wake the manager even if the peer sends nothing after losing credit.
+    pub async fn next_finished(&mut self) -> (String, u32, u32) {
+        while let Some(result) = self.viewers.join_next().await {
+            if let Ok(viewer) = result {
+                return viewer;
+            }
+        }
+        std::future::pending().await
+    }
+
+    pub async fn finish_viewer(&mut self, (key, control, video): (String, u32, u32)) {
+        // A late completion may follow a peer close or a replacement session.
+        if !self
+            .running
+            .get(&key)
+            .is_some_and(|v| v.control_stream_id == control && v.video_stream_id == video)
+        {
+            return;
+        }
+        if let Some(viewer) = self.running.remove(&key) {
+            viewer.stop();
+        }
+        for id in [control, video] {
+            self.stream_roles.remove(&id);
+            let _ = self.bus.end_stream(id).await;
         }
     }
 
@@ -164,36 +340,42 @@ impl SessionManager {
         }
     }
 
-    /// Tells each running viewer session whose list of displays is another one.
+    /// Each poll retries missed list changes and selections independently for each viewer.
     pub async fn notify_displays_changed(&self, displays: &[DisplayInfo]) {
         for viewer in self.running.values() {
-            {
-                let mut st = viewer
-                    .input_state
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                if st.displays == displays {
-                    continue;
-                }
-                st.displays = displays.to_vec();
-                if !st.displays.iter().any(|d| d.index == st.active_display_index) {
-                    st.active_display_index = st.displays.first().map(|d| d.index).unwrap_or(0);
-                }
+            let mut st = viewer.input_state.lock().unwrap_or_else(|e| e.into_inner());
+            if viewer.cmd_tx.is_closed() {
+                continue;
             }
-            let _ = viewer
-                .cmd_tx
-                .try_send(SessionCommand::DisplaysChanged(displays.to_vec()));
+            if st.latest != displays {
+                st.invalidate(&viewer.input_tx);
+                st.latest = displays.to_vec();
+                // Forget a removed selection even if the list itself is
+                // superseded before it can be queued.
+                st.pending_display_id = st
+                    .pending_display_id
+                    .filter(|id| displays.iter().any(|d| d.id == *id));
+            }
+            if st.displays != displays {
+                let Ok(slot) = viewer.cmd_tx.try_reserve() else {
+                    continue;
+                };
+                st.active_display_index = index_after_poll(displays, st.active_display_id());
+                st.displays = displays.to_vec();
+                st.outstanding += 1;
+                slot.send(SessionCommand::DisplaysChanged(displays.to_vec()));
+            }
+            st.flush_selection(&viewer.cmd_tx);
         }
     }
 
     /// Immediately stops all viewer capture streams and closes active Stream Bus streams.
     pub async fn disconnect_all(&mut self) {
         let running: Vec<(String, RunningViewer)> = self.running.drain().collect();
+        for (_, viewer) in &running {
+            viewer.stop();
+        }
         for (_, viewer) in running {
-            if viewer.input_tx.try_send(InputTaskCommand::Stop).is_err() {
-                let _ = viewer.input_tx.send(InputTaskCommand::Stop).await;
-            }
-            let _ = viewer.cmd_tx.send(SessionCommand::Stop).await;
             let _ = self.bus.end_stream(viewer.video_stream_id).await;
             let _ = self.bus.end_stream(viewer.control_stream_id).await;
         }
@@ -207,7 +389,10 @@ impl SessionManager {
             }
         }
         self.stream_roles.clear();
-        self.backend.release_all_inputs();
+        self.input_owner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .release(self.backend.as_ref());
     }
 
     async fn handle_open(&mut self, stream_id: u32, payload: OpenPayload) {
@@ -355,10 +540,7 @@ impl SessionManager {
         } = msg
         {
             if let Some(prev) = self.running.remove(viewer_key) {
-                if prev.input_tx.try_send(InputTaskCommand::Stop).is_err() {
-                    let _ = prev.input_tx.send(InputTaskCommand::Stop).await;
-                }
-                let _ = prev.cmd_tx.send(SessionCommand::Stop).await;
+                prev.stop();
             }
             let params = StartParams {
                 viewer_id: viewer_id.clone(),
@@ -408,19 +590,22 @@ impl SessionManager {
             // Fast path 1: Input events go STRAIGHT to the dedicated high-priority input thread,
             // NEVER waiting behind video encoding, video sends, or `cmd_tx`!
             HostControlMessage::Input { event } => {
-                match &event {
-                    // Pointer move coalescing under extreme bursts; keys and clicks are never dropped.
-                    RemoteDesktopInputEvent::MouseMove { .. } => {
-                        let _ = running.input_tx.try_send(InputTaskCommand::Inject(event));
+                let route = running
+                    .input_state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .route();
+                let Some(route) = route else {
+                    if matches!(event, RemoteDesktopInputEvent::MouseMoveRel { .. }) {
+                        let _ = running.input_tx.try_send(InputTaskCommand::ReportCursor);
                     }
-                    _ => {
-                        if running
-                            .input_tx
-                            .try_send(InputTaskCommand::Inject(event.clone()))
-                            .is_err()
-                        {
-                            let _ = running.input_tx.send(InputTaskCommand::Inject(event)).await;
-                        }
+                    return;
+                };
+                let coalesce = matches!(event, RemoteDesktopInputEvent::MouseMove { .. });
+                let cmd = InputTaskCommand::Inject(route, event);
+                if let Err(mpsc::error::TrySendError::Full(cmd)) = running.input_tx.try_send(cmd) {
+                    if !coalesce {
+                        let _ = running.input_tx.send(cmd).await;
                     }
                 }
             }
@@ -451,62 +636,48 @@ impl SessionManager {
             // Update shared input routing state synchronously BEFORE forwarding to the session
             // loop so mode/display/modifier transitions are strictly ordered with subsequent inputs.
             HostControlMessage::SessionSetMode { mode } => {
-                let left_control = {
-                    let mut st = running
-                        .input_state
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
-                    let prev = st.mode;
-                    st.mode = mode;
-                    prev == SessionMode::Control && mode != SessionMode::Control
-                };
-                if left_control
-                    && running
-                        .input_tx
-                        .try_send(InputTaskCommand::ReleaseAll)
-                        .is_err()
-                {
-                    let _ = running.input_tx.send(InputTaskCommand::ReleaseAll).await;
-                }
-                let _ = running
-                    .cmd_tx
-                    .try_send(SessionCommand::Control(HostControlMessage::SessionSetMode {
-                        mode,
-                    }));
-            }
-            HostControlMessage::SessionSelectDisplay { display_index } => {
                 {
                     let mut st = running
                         .input_state
                         .lock()
                         .unwrap_or_else(|e| e.into_inner());
-                    if st.displays.iter().any(|d| d.index == display_index) {
-                        st.active_display_index = display_index;
+                    if st.mode != mode {
+                        st.invalidate(&running.input_tx);
+                        st.mode = mode;
                     }
                 }
                 let _ = running.cmd_tx.try_send(SessionCommand::Control(
-                    HostControlMessage::SessionSelectDisplay { display_index },
+                    HostControlMessage::SessionSetMode { mode },
                 ));
+            }
+            HostControlMessage::SessionSelectDisplay { display_index } => {
+                let mut st = running
+                    .input_state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let requested = st
+                    .latest
+                    .iter()
+                    .find(|d| d.index == display_index)
+                    .map(|d| d.id);
+                if requested.is_some() || st.pending_display_id.is_some() {
+                    st.invalidate(&running.input_tx);
+                    st.pending_display_id = requested;
+                    st.flush_selection(&running.cmd_tx);
+                }
             }
             HostControlMessage::SessionSetModifierMap {
                 map_primary_modifier,
             } => {
-                let changed = {
+                {
                     let mut st = running
                         .input_state
                         .lock()
                         .unwrap_or_else(|e| e.into_inner());
-                    let c = st.map_primary_modifier != map_primary_modifier;
-                    st.map_primary_modifier = map_primary_modifier;
-                    c
-                };
-                if changed
-                    && running
-                        .input_tx
-                        .try_send(InputTaskCommand::ReleaseAll)
-                        .is_err()
-                {
-                    let _ = running.input_tx.send(InputTaskCommand::ReleaseAll).await;
+                    if st.map_primary_modifier != map_primary_modifier {
+                        st.invalidate(&running.input_tx);
+                        st.map_primary_modifier = map_primary_modifier;
+                    }
                 }
                 let _ = running.cmd_tx.try_send(SessionCommand::Control(
                     HostControlMessage::SessionSetModifierMap {
@@ -572,133 +743,55 @@ impl SessionManager {
             .or_else(|| displays.first().map(|d| d.index))
             .unwrap_or(0);
 
-        let input_state = Arc::new(Mutex::new(InputRoutingState {
-            mode: start_params.mode,
-            displays: displays.clone(),
+        let input_state = Arc::new(Mutex::new(InputRoutingState::new(
+            start_params.mode,
+            displays.clone(),
             active_display_index,
-            map_primary_modifier: start_params.map_primary_modifier,
-        }));
+            start_params.map_primary_modifier,
+        )));
 
         // Dedicated non-blocking outbound control message channel so cursor/notice/stats never
         // wait behind video frames or block the dedicated OS input thread.
         let (ctrl_out_tx, mut ctrl_out_rx) = mpsc::channel::<PluginControlMessage>(256);
+        // Count complete display messages in FIFO order. Reserving a control
+        // queue slot says nothing about the writer's remaining stream credit.
+        let (display_tx, display_rx) = tokio::sync::watch::channel(0u64);
+        let (input_tx, input_rx) = mpsc::channel(512);
+        let state_for_ctrl = input_state.clone();
+        let input_for_ctrl = input_tx.clone();
         let bus_for_ctrl = self.bus.clone();
         tokio::spawn(async move {
             while let Some(msg) = ctrl_out_rx.recv().await {
-                if let Ok(wire) = encode_control_message_bytes(&msg) {
-                    if bus_for_ctrl
-                        .send_bytes(control_stream_id, wire, CONTROL_SEND_TIMEOUT)
-                        .await
-                        .is_err()
-                    {
-                        break;
-                    }
+                let Ok(wire) = encode_control_message_bytes(&msg) else {
+                    break;
+                };
+                if bus_for_ctrl
+                    .send_bytes(control_stream_id, wire, CONTROL_SEND_TIMEOUT)
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+                if matches!(
+                    msg,
+                    PluginControlMessage::SessionReady { .. }
+                        | PluginControlMessage::DisplaysChanged { .. }
+                ) {
+                    display_tx.send_modify(|count| *count += 1);
                 }
             }
+            // The video loop may still be waiting on its own credit.
+            stop_input(&state_for_ctrl, &input_for_ctrl);
         });
 
-        // Dedicated high-priority OS thread for input injection (decoupled from video & Tokio).
-        let (input_tx, mut input_rx) = mpsc::channel::<InputTaskCommand>(512);
-        let backend_for_input = Arc::clone(&self.backend);
-        let state_for_input = Arc::clone(&input_state);
-        let cursor_images = start_params.cursor_images;
-        let cursors = CursorSender::new(ctrl_out_tx.clone(), cursor_images);
-        let input_cursors = cursors.clone();
-        let ctrl_for_input = ctrl_out_tx.clone();
-        let _ = std::thread::Builder::new()
-            .name("yuyu-rd-input".into())
-            .spawn(move || {
-                let mut uipi = UipiNoticeTracker::default();
-                let mut last_perm_notice: Option<Instant> = None;
-                let mut had_control_input = false;
-
-                while let Some(cmd) = input_rx.blocking_recv() {
-                    match cmd {
-                        InputTaskCommand::Stop => {
-                            if had_control_input {
-                                backend_for_input.release_all_inputs();
-                                had_control_input = false;
-                            }
-                            break;
-                        }
-                        InputTaskCommand::ReleaseAll => {
-                            let is_control = {
-                                let st = state_for_input
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner());
-                                st.mode == SessionMode::Control
-                            };
-                            if had_control_input || is_control {
-                                backend_for_input.release_all_inputs();
-                                had_control_input = false;
-                            }
-                        }
-                        InputTaskCommand::Inject(event) => {
-                            let (allowed, display_id, map_primary) = {
-                                let st = state_for_input
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner());
-                                (
-                                    st.mode == SessionMode::Control,
-                                    st.active_display_id(),
-                                    st.map_primary_modifier,
-                                )
-                            };
-                            // Hard security invariant: NEVER inject input when viewer is not in `control` mode.
-                            if !allowed {
-                                continue;
-                            }
-                            had_control_input = true;
-                            match backend_for_input.inject_input(
-                                display_id, &event, map_primary, cursor_images,
-                            ) {
-                                InputResult::Ok(Some(cursor)) => input_cursors.send(cursor),
-                                InputResult::Ok(None) => {}
-                                InputResult::UipiBlocked(msg) => {
-                                    if uipi.on_blocked(Instant::now(), NOTICE_RATE_LIMIT) {
-                                        let _ = ctrl_for_input.try_send(
-                                            PluginControlMessage::Notice {
-                                                code: NoticeCode::UipiBlocked,
-                                                message: msg,
-                                            },
-                                        );
-                                    }
-                                }
-                                InputResult::PermissionDenied(msg) => {
-                                    let now = Instant::now();
-                                    let should_send = last_perm_notice
-                                        .map(|t| now.duration_since(t) >= NOTICE_RATE_LIMIT)
-                                        .unwrap_or(true);
-                                    if should_send {
-                                        last_perm_notice = Some(now);
-                                        let _ = ctrl_for_input.try_send(
-                                            PluginControlMessage::Notice {
-                                                code: NoticeCode::PermissionLost,
-                                                message: msg,
-                                            },
-                                        );
-                                    }
-                                }
-                            }
-                        }
-                        InputTaskCommand::CheckRestriction => {}
-                    }
-                    if uipi.is_blocked()
-                        && uipi.ends_with(backend_for_input.foreground_access())
-                        && ctrl_for_input
-                            .try_send(PluginControlMessage::Notice {
-                                code: NoticeCode::UipiCleared,
-                                message: String::new(),
-                            })
-                            .is_ok()
-                    {
-                        uipi.on_cleared_sent();
-                    }
-                }
-                if had_control_input {
-                    backend_for_input.release_all_inputs();
-                }
-            });
+        let cursors = CursorSender::new(ctrl_out_tx.clone(), start_params.cursor_images);
+        self.start_input_thread(
+            input_rx,
+            &input_state,
+            start_params.cursor_images,
+            &cursors,
+            &ctrl_out_tx,
+        );
 
         let (cmd_tx, cmd_rx) = mpsc::channel::<SessionCommand>(256);
         let (ack_tx, ack_rx) = mpsc::channel::<AckSample>(64);
@@ -707,7 +800,8 @@ impl SessionManager {
         let input_tx_for_loop = input_tx.clone();
         let input_state_for_loop = Arc::clone(&input_state);
 
-        tokio::spawn(async move {
+        let key = viewer_key.to_owned();
+        self.viewers.spawn(async move {
             run_viewer_loop(
                 backend,
                 bus,
@@ -717,12 +811,14 @@ impl SessionManager {
                 start_params,
                 cmd_rx,
                 ack_rx,
+                display_rx,
                 ctrl_out_tx,
                 cursors,
                 input_tx_for_loop,
                 input_state_for_loop,
             )
             .await;
+            (key, control_stream_id, video_stream_id)
         });
 
         self.running.insert(
@@ -738,6 +834,139 @@ impl SessionManager {
         );
     }
 
+    fn start_input_thread(
+        &self,
+        mut input_rx: mpsc::Receiver<InputTaskCommand>,
+        input_state: &Arc<Mutex<InputRoutingState>>,
+        cursor_images: bool,
+        cursors: &CursorSender,
+        ctrl_out_tx: &mpsc::Sender<PluginControlMessage>,
+    ) {
+        // Dedicated high-priority OS thread for input injection (decoupled from video & Tokio).
+        let backend_for_input = Arc::clone(&self.backend);
+        let state_for_input = Arc::clone(input_state);
+        let input_owner = Arc::clone(&self.input_owner);
+        let input_cursors = cursors.clone();
+        let ctrl_for_input = ctrl_out_tx.clone();
+        let _ = std::thread::Builder::new()
+            .name("yuyu-rd-input".into())
+            .spawn(move || {
+                let mut uipi = UipiNoticeTracker::default();
+                let mut last_perm_notice: Option<Instant> = None;
+                let backend = backend_for_input.as_ref();
+                while let Some(cmd) = input_rx.blocking_recv() {
+                    #[cfg(test)]
+                    if let InputTaskCommand::Barrier(entered, resume) = cmd {
+                        let _ = entered.send(());
+                        let _ = resume.recv();
+                        continue;
+                    }
+                    let mut owner = input_owner.lock().unwrap_or_else(|e| e.into_inner());
+                    let (stopped, generation) = {
+                        let st = state_for_input.lock().unwrap_or_else(|e| e.into_inner());
+                        (st.stopped, st.generation)
+                    };
+                    if stopped {
+                        break;
+                    }
+                    if owner.owns(&state_for_input)
+                        && (matches!(cmd, InputTaskCommand::ReleaseAll)
+                            || owner
+                                .current
+                                .as_ref()
+                                .is_some_and(|(_, previous)| *previous != generation))
+                    {
+                        owner.release(backend);
+                    }
+                    if let InputTaskCommand::Inject(route, event) = cmd {
+                        let current = || {
+                            state_for_input
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .route()
+                        };
+                        if current() != Some(route) {
+                            continue;
+                        }
+                        if !owner.owns(&state_for_input) {
+                            owner.release(backend);
+                            // Recheck after a potentially slow platform release.
+                            if current() != Some(route) {
+                                continue;
+                            }
+                            owner.current = Some((state_for_input.clone(), route.generation));
+                        }
+                        let result = backend.inject_input(
+                            route.display_id,
+                            &event,
+                            route.map_primary_modifier,
+                            cursor_images,
+                        );
+                        drop(owner);
+                        match result {
+                            InputResult::Ok(Some(cursor)) => input_cursors.send(cursor),
+                            InputResult::Ok(None) => {}
+                            InputResult::UipiBlocked(msg) => {
+                                if uipi.on_blocked(Instant::now(), NOTICE_RATE_LIMIT) {
+                                    let _ = ctrl_for_input.try_send(PluginControlMessage::Notice {
+                                        code: NoticeCode::UipiBlocked,
+                                        message: msg,
+                                    });
+                                }
+                            }
+                            InputResult::PermissionDenied(msg) => {
+                                let now = Instant::now();
+                                let should_send = last_perm_notice
+                                    .map(|t| now.duration_since(t) >= NOTICE_RATE_LIMIT)
+                                    .unwrap_or(true);
+                                if should_send {
+                                    last_perm_notice = Some(now);
+                                    let _ = ctrl_for_input.try_send(PluginControlMessage::Notice {
+                                        code: NoticeCode::PermissionLost,
+                                        message: msg,
+                                    });
+                                }
+                            }
+                        }
+                    } else {
+                        drop(owner);
+                        if matches!(cmd, InputTaskCommand::ReportCursor) {
+                            let id = state_for_input
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .initial_cursor_target();
+                            if let Some((x, y, visible, shape)) =
+                                id.and_then(|id| backend.cursor_state(id))
+                            {
+                                input_cursors.send(crate::cursor::CursorState {
+                                    x,
+                                    y,
+                                    visible,
+                                    shape,
+                                    image: None,
+                                });
+                            }
+                        }
+                    }
+                    if uipi.is_blocked()
+                        && uipi.ends_with(backend_for_input.foreground_access())
+                        && ctrl_for_input
+                            .try_send(PluginControlMessage::Notice {
+                                code: NoticeCode::UipiCleared,
+                                message: String::new(),
+                            })
+                            .is_ok()
+                    {
+                        uipi.on_cleared_sent();
+                    }
+                }
+                let mut owner = input_owner.lock().unwrap_or_else(|e| e.into_inner());
+                if owner.owns(&state_for_input) {
+                    owner.release(backend);
+                }
+            });
+    }
+
     async fn handle_stream_closed(&mut self, stream_id: u32) {
         self.bus.mark_closed(stream_id);
         let Some(role) = self.stream_roles.remove(&stream_id) else {
@@ -747,10 +976,7 @@ impl SessionManager {
             StreamRole::Control { viewer_key, .. } | StreamRole::Video { viewer_key } => viewer_key,
         };
         if let Some(running) = self.running.remove(&viewer_key) {
-            if running.input_tx.try_send(InputTaskCommand::Stop).is_err() {
-                let _ = running.input_tx.send(InputTaskCommand::Stop).await;
-            }
-            let _ = running.cmd_tx.send(SessionCommand::Stop).await;
+            running.stop();
             let other_sid = if running.control_stream_id == stream_id {
                 running.video_stream_id
             } else {
@@ -797,11 +1023,19 @@ impl EncoderWorkerHandle {
     ) -> Self {
         let (tx, mut rx) = mpsc::channel::<EncoderWorkerCmd>(8);
         let in_flight = Arc::new(AtomicU32::new(0));
-        let in_flight_worker = Arc::clone(&in_flight);
 
         let _ = std::thread::Builder::new()
             .name("yuyu-rd-encode".into())
             .spawn(move || {
+                // Report skipped synchronous frames just like empty async
+                // callbacks so the pipeline can retry a stationary picture.
+                let skipped = |meta| {
+                    let _ = output_tx.send(AsyncEncodedOutput {
+                        frame: None,
+                        meta,
+                        encoded_at: Instant::now(),
+                    });
+                };
                 let mut codec = VideoCodec::H264;
                 let mut target_w: u32 = 1280;
                 let mut target_h: u32 = 720;
@@ -913,7 +1147,7 @@ impl EncoderWorkerHandle {
                                     }
 
                                     let Some(ref mut enc) = encoder else {
-                                        dec_in_flight(&in_flight_worker);
+                                        skipped(meta);
                                         continue;
                                     };
                                     if let Some(fps) = fps {
@@ -935,7 +1169,7 @@ impl EncoderWorkerHandle {
                                             });
                                         }
                                         Ok(EncodeSubmitResult::Immediate(None)) => {
-                                            dec_in_flight(&in_flight_worker);
+                                            skipped(meta);
                                         }
                                         Err(err) => {
                                             eprintln!(
@@ -977,13 +1211,13 @@ impl EncoderWorkerHandle {
                                                             encoded_at: Instant::now(),
                                                         });
                                                     } else {
-                                                        dec_in_flight(&in_flight_worker);
+                                                        skipped(meta);
                                                     }
                                                 } else {
-                                                    dec_in_flight(&in_flight_worker);
+                                                    skipped(meta);
                                                 }
                                             } else {
-                                                dec_in_flight(&in_flight_worker);
+                                                skipped(meta);
                                             }
                                         }
                                     }
@@ -1037,7 +1271,7 @@ impl EncoderWorkerHandle {
                                             encoded_at: Instant::now(),
                                         });
                                     } else {
-                                        dec_in_flight(&in_flight_worker);
+                                        skipped(meta);
                                     }
                                 }
                             }
@@ -1090,12 +1324,7 @@ impl EncoderWorkerHandle {
 fn dec_in_flight(counter: &AtomicU32) {
     let mut cur = counter.load(Ordering::Acquire);
     while cur > 0 {
-        match counter.compare_exchange_weak(
-            cur,
-            cur - 1,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        ) {
+        match counter.compare_exchange_weak(cur, cur - 1, Ordering::AcqRel, Ordering::Acquire) {
             Ok(_) => break,
             Err(next) => cur = next,
         }
@@ -1154,7 +1383,15 @@ impl TelemetryTracker {
     }
 }
 
+#[derive(Clone, Copy)]
+enum DisplayStage {
+    AwaitingNotice { replay: bool },
+    AwaitingPicture,
+    Streaming,
+}
+
 struct ViewerPipeline {
+    display_stage: DisplayStage,
     bus: StreamBusHandle,
     video_stream_id: u32,
     ctrl_out_tx: mpsc::Sender<PluginControlMessage>,
@@ -1188,14 +1425,30 @@ struct ViewerPipeline {
 }
 
 impl ViewerPipeline {
+    fn await_display_notice(&mut self, input: &Mutex<InputRoutingState>) {
+        input.lock().unwrap_or_else(|e| e.into_inner()).applied();
+        self.display_stage = DisplayStage::AwaitingNotice {
+            replay: self.last_frame.is_some(),
+        };
+    }
+
+    fn display_announced(&mut self) {
+        let DisplayStage::AwaitingNotice { replay } = self.display_stage else {
+            return;
+        };
+        self.display_stage = DisplayStage::AwaitingPicture;
+        self.last_sent_avcc = None;
+        // Video has its own credit and may have raced the notice. A viewer
+        // can discard that picture and still ACK it, even on a static screen.
+        if replay {
+            self.request_keyframe();
+        }
+    }
+
     fn pause_encoding(&mut self) {
-        if self.abr.app_controls_rate() {
-            // The desktop may stay still until we replay this picture on resume.
-            if let Some(latest) = self.pending_frame.take() {
-                self.last_frame = Some(latest);
-            }
-        } else {
-            self.pending_frame = None;
+        // A stationary desktop may never produce another capture after resume.
+        if let Some(latest) = self.pending_frame.take() {
+            self.last_frame = Some(latest);
         }
         self.tail_timer_deadline = None;
         self.static_refine_deadline = None;
@@ -1225,10 +1478,7 @@ impl ViewerPipeline {
             return;
         }
         if previous_fps == 0 {
-            self.next_due = now;
-            if let Some(frame) = self.last_frame.clone() {
-                self.on_captured_frame(frame, true);
-            }
+            self.replay_latest();
         } else if self.pending_frame.is_some() {
             self.flush_pending_frame_at(now);
         }
@@ -1242,14 +1492,18 @@ impl ViewerPipeline {
     }
 
     fn request_keyframe(&mut self) {
-        self.abr.request_keyframe_with_reason(true, IdrReason::ViewerRequest);
+        self.abr
+            .request_keyframe_with_reason(true, IdrReason::ViewerRequest);
+        self.replay_latest();
+    }
+
+    fn replay_latest(&mut self) {
         self.dirty.reset();
         self.next_due = Instant::now();
-        let latest = if self.abr.app_controls_rate() {
-            self.pending_frame.take().or_else(|| self.last_frame.clone())
-        } else {
-            self.last_frame.clone()
-        };
+        let latest = self
+            .pending_frame
+            .take()
+            .or_else(|| self.last_frame.clone());
         if let Some(cached) = latest {
             self.on_captured_frame(cached, true);
         }
@@ -1301,8 +1555,13 @@ impl ViewerPipeline {
             return false;
         }
         // At app rates the next decision needs the actual size of this frame.
-        let capacity = if self.abr.app_controls_rate() { 1 } else { MAX_ENCODER_IN_FLIGHT };
-        if self.encoder_worker.current_in_flight() >= capacity {
+        let capacity = if self.abr.app_controls_rate() {
+            1
+        } else {
+            MAX_ENCODER_IN_FLIGHT
+        };
+        let in_flight = self.encoder_worker.current_in_flight();
+        if in_flight >= capacity {
             return false;
         }
 
@@ -1312,11 +1571,18 @@ impl ViewerPipeline {
             emit_config,
             bitrate_bps,
             jpeg_quality,
-            ..
+            idr_reason,
         } = decision
         else {
             return false;
         };
+
+        // The initial IDR request clears only when its packet is sent. Keep
+        // the latest picture in the tail slot until that first encode returns.
+        if self.codec == VideoCodec::H264 && idr_reason == Some(IdrReason::Initial) && in_flight > 0
+        {
+            return false;
+        }
 
         let meta = FrameEncodeMeta {
             width: self.target_w,
@@ -1363,7 +1629,11 @@ impl ViewerPipeline {
     }
 
     fn retry_deadline(&self, now: Instant) -> Instant {
-        let due = self.abr.pacing_deadline().unwrap_or(self.next_due).max(self.next_due);
+        let due = self
+            .abr
+            .pacing_deadline()
+            .unwrap_or(self.next_due)
+            .max(self.next_due);
         if due > now {
             due
         } else {
@@ -1379,7 +1649,9 @@ impl ViewerPipeline {
             return;
         }
 
-        if !self.is_frame_dirty(&frame, force_dirty) {
+        // A clean first sample can be the only sample on a static desktop.
+        let first = self.last_frame.is_none() && self.pending_frame.is_none();
+        if !self.is_frame_dirty(&frame, force_dirty) && !first {
             return;
         }
 
@@ -1454,27 +1726,65 @@ impl ViewerPipeline {
         }
     }
 
+    // No newer capture may arrive. Retry only the latest submission, with
+    // normal pacing, and never replace an even newer picture in the tail slot.
+    fn retry_latest(&mut self, meta: FrameEncodeMeta) {
+        if self.pending_frame.is_some() {
+            self.flush_pending_frame();
+        } else if !meta.is_refinement
+            && self
+                .last_frame
+                .as_ref()
+                .is_some_and(|frame| frame.captured_at == meta.captured_at)
+        {
+            self.pending_frame = self.last_frame.clone();
+            self.tail_timer_deadline = Some(self.retry_deadline(Instant::now()));
+        }
+    }
+
     /// Sends a completed encoded video frame over the Stream Bus using zero-copy `Bytes`.
     /// Returns `false` ONLY on fatal stream/transport closure; on `CreditTimeout`, drops ONLY
     /// the current frame, triggers post-encode IDR recovery, and returns `true` to keep streaming!
-    async fn handle_encoded_output(&mut self, out: AsyncEncodedOutput) -> bool {
+    async fn handle_encoded_output(
+        &mut self,
+        out: AsyncEncodedOutput,
+        input_state: &Mutex<InputRoutingState>,
+    ) -> bool {
         self.encoder_worker.mark_output_received();
 
         if self.abr.is_paused() {
             if self.abr.target_fps() == 0 && out.frame.is_some() {
-                self.abr.request_keyframe_with_reason(true, IdrReason::Initial);
+                self.abr
+                    .request_keyframe_with_reason(true, IdrReason::Initial);
             }
             return true;
         }
 
         // The next frame is a keyframe after a switch, so leaving these out breaks no picture.
-        let of_shown_display = out.meta.captured_at >= self.shown_since;
-        let Some(encoded_frame) = out.frame.filter(|_| of_shown_display) else {
+        let of_shown_display = out.meta.captured_at >= self.shown_since
+            && out.meta.display_index == self.active_display_index;
+        if !of_shown_display {
             if self.pending_frame.is_some() {
                 self.flush_pending_frame();
             }
             return true;
+        }
+        let Some(encoded_frame) = out.frame else {
+            self.retry_latest(out.meta);
+            return true;
         };
+
+        if matches!(self.display_stage, DisplayStage::AwaitingPicture)
+            && self.codec == VideoCodec::H264
+            && (!encoded_frame.is_keyframe || encoded_frame.avcc_config.is_none())
+        {
+            // A delta already being encoded when the notice went out may
+            // depend on a discarded picture. Start a new decoding chain.
+            self.abr
+                .request_keyframe_with_reason(true, IdrReason::Reconfigure);
+            self.retry_latest(out.meta);
+            return true;
+        }
 
         let send_start = Instant::now();
         let mut sent_config = false;
@@ -1498,11 +1808,7 @@ impl ViewerPipeline {
                     if let Ok(pkt_bytes) = encode_video_packet_bytes(&hdr, avcc) {
                         match self
                             .bus
-                            .send_frame_bytes(
-                                self.video_stream_id,
-                                pkt_bytes,
-                                VIDEO_CREDIT_TIMEOUT,
-                            )
+                            .send_frame_bytes(self.video_stream_id, pkt_bytes, VIDEO_CREDIT_TIMEOUT)
                             .await
                         {
                             Ok(()) => {
@@ -1514,6 +1820,7 @@ impl ViewerPipeline {
                                 self.abr.on_post_encode_drop(Instant::now());
                                 self.abr
                                     .request_keyframe_with_reason(true, IdrReason::PostEncodeDrop);
+                                self.retry_latest(out.meta);
                                 return true;
                             }
                             Err(_) => return false,
@@ -1557,6 +1864,24 @@ impl ViewerPipeline {
         {
             Ok(()) => {
                 let send_end = Instant::now();
+                match &mut self.display_stage {
+                    DisplayStage::AwaitingNotice { replay } => *replay = true,
+                    DisplayStage::AwaitingPicture
+                        if kind == FrameKind::JpegFrame || self.last_sent_avcc.is_some() =>
+                    {
+                        let shown = self
+                            .displays
+                            .iter()
+                            .find(|d| d.index == self.active_display_index)
+                            .map(|d| d.id);
+                        input_state
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .shown_id = shown;
+                        self.display_stage = DisplayStage::Streaming;
+                    }
+                    _ => {}
+                }
                 let capture_to_encode_ms = out
                     .meta
                     .encode_started_at
@@ -1572,10 +1897,7 @@ impl ViewerPipeline {
                     .saturating_duration_since(out.encoded_at)
                     .as_secs_f64()
                     * 1000.0;
-                let send_ms = send_end
-                    .saturating_duration_since(send_start)
-                    .as_secs_f64()
-                    * 1000.0;
+                let send_ms = send_end.saturating_duration_since(send_start).as_secs_f64() * 1000.0;
                 self.telemetry.record_sent(
                     send_end,
                     capture_to_encode_ms,
@@ -1613,6 +1935,7 @@ impl ViewerPipeline {
                 // Non-fatal backpressure timeout (0 bytes emitted): drop ONLY this frame,
                 // schedule post-encode IDR recovery, and keep the viewer session alive!
                 self.abr.on_post_encode_drop(Instant::now());
+                self.retry_latest(out.meta);
                 true
             }
             Err(_) => false,
@@ -1689,63 +2012,31 @@ impl ViewerPipeline {
         }
     }
 
-    /// The message is for clients that show unknown notices as they are. They keep showing it when
-    /// the picture is there, so it has to stay true.
-    fn notify_display_waiting(&self) {
-        let _ = self.ctrl_out_tx.try_send(PluginControlMessage::Notice {
-            code: NoticeCode::DisplayWaiting,
-            message: "This display gave no picture at first, so its capture is set up again.".into(),
-        });
-    }
-
-    fn notify_display_ready(&self) {
-        let _ = self.ctrl_out_tx.try_send(PluginControlMessage::Notice {
-            code: NoticeCode::DisplayReady,
-            message: String::new(),
-        });
-    }
-
-    /// The message is for clients that show unknown notices as they are.
-    fn notify_screen_saver(&self, code: NoticeCode) {
-        let message = match code {
-            NoticeCode::ScreenSaverViewOnly => {
-                "A screen saver is running. A view-only connection does not close it."
-            }
-            NoticeCode::ScreenSaverProtected => {
-                "A screen saver is running and asks for a sign-in on the computer."
-            }
-            NoticeCode::ScreenSaverActive => "A screen saver is running and could not be closed.",
-            _ => "",
-        };
-        let _ = self.ctrl_out_tx.try_send(PluginControlMessage::Notice {
-            code,
-            message: message.into(),
-        });
-    }
-
     fn emit_stats(&mut self) {
         let now = Instant::now();
         let abr_stats = self.abr.stats_at(now);
         let fps = self.telemetry.current_fps(now);
-        let _ = self.ctrl_out_tx.try_send(PluginControlMessage::SessionStats {
-            fps,
-            bitrate_bps: abr_stats.target_bitrate_bps,
-            estimated_bandwidth_bps: abr_stats.estimated_bandwidth_bps,
-            width: self.target_w,
-            height: self.target_h,
-            rtt_ms: abr_stats.ewma_rtt_ms,
-            min_rtt_ms: abr_stats.min_rtt_ms,
-            queue_delay_ms: abr_stats.queue_delay_ms,
-            decode_ms: abr_stats.ewma_decode_ms,
-            in_flight_frames: abr_stats.in_flight as u32,
-            in_flight_bytes: abr_stats.in_flight_bytes,
-            dropped_frames: abr_stats.dropped_frames,
-            keyframes_last_minute: abr_stats.keyframes_last_minute,
-            idr_reasons: abr_stats.idr_reasons,
-            timing: self.telemetry.timing,
-            hardware: self.hardware_used,
-            local_cursor: self.local_cursor,
-        });
+        let _ = self
+            .ctrl_out_tx
+            .try_send(PluginControlMessage::SessionStats {
+                fps,
+                bitrate_bps: abr_stats.target_bitrate_bps,
+                estimated_bandwidth_bps: abr_stats.estimated_bandwidth_bps,
+                width: self.target_w,
+                height: self.target_h,
+                rtt_ms: abr_stats.ewma_rtt_ms,
+                min_rtt_ms: abr_stats.min_rtt_ms,
+                queue_delay_ms: abr_stats.queue_delay_ms,
+                decode_ms: abr_stats.ewma_decode_ms,
+                in_flight_frames: abr_stats.in_flight as u32,
+                in_flight_bytes: abr_stats.in_flight_bytes,
+                dropped_frames: abr_stats.dropped_frames,
+                keyframes_last_minute: abr_stats.keyframes_last_minute,
+                idr_reasons: abr_stats.idr_reasons,
+                timing: self.telemetry.timing,
+                hardware: self.hardware_used,
+                local_cursor: self.local_cursor,
+            });
     }
 }
 
@@ -1759,6 +2050,7 @@ async fn run_viewer_loop(
     start: StartParams,
     mut cmd_rx: mpsc::Receiver<SessionCommand>,
     mut ack_rx: mpsc::Receiver<AckSample>,
+    mut display_rx: tokio::sync::watch::Receiver<u64>,
     ctrl_out_tx: mpsc::Sender<PluginControlMessage>,
     cursors: CursorSender,
     input_tx: mpsc::Sender<InputTaskCommand>,
@@ -1791,9 +2083,7 @@ async fn run_viewer_loop(
             reply: Some(init_reply_tx),
         })
         .await;
-    let (actual_codec, hardware_used) = init_reply_rx
-        .await
-        .unwrap_or((start.codec, false));
+    let (actual_codec, hardware_used) = init_reply_rx.await.unwrap_or((start.codec, false));
 
     let ready_msg = PluginControlMessage::SessionReady {
         viewer_id: start.viewer_id.clone(),
@@ -1806,7 +2096,7 @@ async fn run_viewer_loop(
     };
     if ctrl_out_tx.send(ready_msg).await.is_err() {
         let _ = encoder_worker.tx.try_send(EncoderWorkerCmd::Stop);
-        let _ = input_tx.try_send(InputTaskCommand::Stop);
+        stop_input(&input_state, &input_tx);
         return;
     }
 
@@ -1824,6 +2114,7 @@ async fn run_viewer_loop(
     );
 
     let mut pipeline = ViewerPipeline {
+        display_stage: DisplayStage::AwaitingNotice { replay: false },
         bus,
         video_stream_id,
         ctrl_out_tx: ctrl_out_tx.clone(),
@@ -1857,45 +2148,42 @@ async fn run_viewer_loop(
     let mut last_cursor_key = None;
     let mut paused = false;
     let mut screen_saver = ScreenSaverGuard::default();
-    // Whether the shown display is late with its picture, and whether the viewer was told so.
-    let mut display_late = false;
-    let mut late_told = false;
+    let mut updates = DisplayUpdates::default();
 
     loop {
+        // Waiting wakes the loop only once. Recheck the current target after a
+        // screen saver clears or playback resumes, before taking another event.
+        updates
+            .check_wait(pipeline.feed.first_frame_overdue() && !paused && !screen_saver.is_told());
         let tail_deadline = pipeline.tail_timer_deadline;
         let refine_deadline = pipeline.static_refine_deadline;
 
         tokio::select! {
             biased;
 
+            // A failed writer cannot recover, even with more commands queued.
+            _ = ctrl_out_tx.closed() => break,
+
             // Priority 1: Control commands (Stop, pause, keyframe, quality, display switch).
             cmd = cmd_rx.recv() => {
                 let Some(cmd) = cmd else { break };
+                if cmd_rx.is_closed() { break; }
                 match cmd {
                     SessionCommand::Stop => break,
                     SessionCommand::DisplaysChanged(new_displays) => {
-                        let prev_active = pipeline.active_display();
-                        pipeline.displays = new_displays.clone();
-                        let mut needs_reconfigure = false;
-                        if !pipeline.displays.iter().any(|d| d.index == pipeline.active_display_index) {
-                            pipeline.active_display_index = pipeline.displays.first().map(|d| d.index).unwrap_or(0);
-                            needs_reconfigure = true;
-                        } else {
-                            let next_active = pipeline.active_display();
-                            if next_active.id != prev_active.id
-                                || next_active.width != prev_active.width
-                                || next_active.height != prev_active.height
-                            {
-                                needs_reconfigure = true;
-                            }
-                        }
-                        if needs_reconfigure {
+                        let prev = pipeline.displays.iter().find(|d| d.index == pipeline.active_display_index);
+                        let index = index_after_poll(&new_displays, prev.map(|d| d.id));
+                        let next = new_displays.iter().find(|d| d.index == index);
+                        let target = next.map(|d| d.id);
+                        let switched = prev.map(|d| d.id) != target;
+                        let reconfigure = prev != next;
+                        pipeline.displays = new_displays;
+                        pipeline.active_display_index = index;
+                        if reconfigure {
                             pipeline.reconfigure_target(IdrReason::Reconfigure).await;
                         }
-                        let _ = pipeline.ctrl_out_tx.try_send(PluginControlMessage::DisplaysChanged {
-                            displays: new_displays,
-                            active_display_index: pipeline.active_display_index,
-                        });
+                        pipeline.await_display_notice(&input_state);
+                        updates.changed(&pipeline, switched);
                     }
                     SessionCommand::Control(ctrl) => match ctrl {
                         HostControlMessage::SessionSetQuality { quality } => {
@@ -1904,12 +2192,11 @@ async fn run_viewer_loop(
                         }
                         HostControlMessage::SessionSelectDisplay { display_index } => {
                             if pipeline.displays.iter().any(|d| d.index == display_index) {
+                                let switched = pipeline.active_display_index != display_index;
                                 pipeline.active_display_index = display_index;
                                 pipeline.reconfigure_target(IdrReason::Reconfigure).await;
-                                let _ = pipeline.ctrl_out_tx.try_send(PluginControlMessage::DisplaysChanged {
-                                    displays: pipeline.displays.clone(),
-                                    active_display_index: pipeline.active_display_index,
-                                });
+                                pipeline.await_display_notice(&input_state);
+                                updates.changed(&pipeline, switched);
                             }
                         }
                         HostControlMessage::SessionSetLocalCursor { local_cursor } => {
@@ -1925,15 +2212,7 @@ async fn run_viewer_loop(
                             if paused {
                                 pipeline.pause_encoding();
                             } else {
-                                pipeline.dirty.reset();
-                                pipeline.next_due = Instant::now();
-                                if let Some(cached) = pipeline.last_frame.clone() {
-                                    pipeline.on_captured_frame(cached, true);
-                                }
-                                if display_late && !late_told && !screen_saver.is_told() {
-                                    late_told = true;
-                                    pipeline.notify_display_waiting();
-                                }
+                                pipeline.replay_latest();
                             }
                         }
                         HostControlMessage::VideoRate(rate) => {
@@ -1951,6 +2230,19 @@ async fn run_viewer_loop(
                         | HostControlMessage::SessionStart { .. } => {}
                     }
                 }
+            }
+
+            // Wait for capacity alongside commands and capture, even if the
+            // desktop is static. Closed outputs cannot recover.
+            written = display_rx.changed() => {
+                if written.is_err() { break; }
+                if updates.announced(*display_rx.borrow_and_update()) {
+                    pipeline.display_announced();
+                }
+            }
+            slot = ctrl_out_tx.reserve(), if updates.pending() => {
+                let Ok(slot) = slot else { break };
+                updates.send(slot);
             }
 
             // Priority 2: Viewer video ACKs (bounded non-blocking intake, drains batch to latest).
@@ -1974,7 +2266,7 @@ async fn run_viewer_loop(
             // Priority 3: Encoded frames ready from the dedicated encoder thread or async VideoToolbox callback.
             encoded = encoded_rx.recv() => {
                 let Some(out) = encoded else { break };
-                if !pipeline.handle_encoded_output(out).await {
+                if !pipeline.handle_encoded_output(out, &input_state).await {
                     break;
                 }
             }
@@ -2003,12 +2295,9 @@ async fn run_viewer_loop(
             ev = pipeline.feed.next() => {
                 match ev {
                     FeedEvent::Frame(frame) => {
-                        display_late = false;
-                        if std::mem::take(&mut late_told) {
-                            pipeline.notify_display_ready();
-                        }
+                        updates.captured();
                         if let ScreenSaverAction::Notify(code) = screen_saver.on_captured() {
-                            pipeline.notify_screen_saver(code);
+                            updates.saver(code);
                         }
                         pipeline.on_captured_frame(frame, false);
                     }
@@ -2026,7 +2315,7 @@ async fn run_viewer_loop(
                             == SessionMode::Control;
                         match screen_saver.on_capture_blocked(state, controls, Instant::now()) {
                             ScreenSaverAction::None => {}
-                            ScreenSaverAction::Notify(code) => pipeline.notify_screen_saver(code),
+                            ScreenSaverAction::Notify(code) => updates.saver(code),
                             ScreenSaverAction::Close => {
                                 let closer = Arc::clone(&backend);
                                 let _ = tokio::task::spawn_blocking(move || {
@@ -2044,35 +2333,27 @@ async fn run_viewer_loop(
                         }
                     }
                     FeedEvent::Lost(msg) => {
-                        let _ = pipeline.ctrl_out_tx.try_send(PluginControlMessage::Notice {
-                            code: NoticeCode::PermissionLost,
-                            message: msg,
-                        });
+                        updates.lost(msg);
                     }
-                    FeedEvent::Waiting => {
-                        display_late = true;
-                        // A screen saver that hides the desktop was already given as the reason.
-                        if !paused && !late_told && !screen_saver.is_told() {
-                            late_told = true;
-                            pipeline.notify_display_waiting();
-                        }
-                    }
+                    FeedEvent::Waiting => continue,
                 }
             }
 
             // Priority 7: Periodic diagnostics HUD telemetry.
             _ = stats_interval.tick() => {
                 pipeline.emit_stats();
-                let _ = input_tx.try_send(InputTaskCommand::CheckRestriction);
+                let _ = input_tx.try_send(InputTaskCommand::CheckState);
             }
         }
     }
 
     // Release OS capture, encoder, and input resources cleanly on viewer exit.
-    let _ = input_tx.try_send(InputTaskCommand::Stop);
+    stop_input(&input_state, &input_tx);
     let _ = pipeline.encoder_worker.tx.try_send(EncoderWorkerCmd::Stop);
 }
 
+#[cfg(test)]
+mod display_tests;
 #[cfg(test)]
 mod rate_tests;
 
@@ -2092,7 +2373,8 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[tokio::test]
-    async fn decoupled_input_executes_without_waiting_on_video_credit_and_credit_timeout_keeps_session_alive() {
+    async fn decoupled_input_executes_without_waiting_on_video_credit_and_credit_timeout_keeps_session_alive(
+    ) {
         let (client_io, mut server_io) = tokio::io::duplex(256 * 1024);
         let mut client = StreamBusClient::from_async_stream(client_io);
         let backend = crate::platform::create_backend(true);
@@ -2187,7 +2469,10 @@ mod tests {
         // Send a relative mouse input immediately — MUST produce `cursor.state` quickly even
         // while `rd/video` has 4 bytes credit and is hitting CreditTimeout!
         let input_wire = encode_control_message(&HostControlMessage::Input {
-            event: RemoteDesktopInputEvent::MouseMoveRel { dx: 24.0, dy: -12.0 },
+            event: RemoteDesktopInputEvent::MouseMoveRel {
+                dx: 24.0,
+                dy: -12.0,
+            },
         })
         .unwrap();
         server_io
@@ -2260,7 +2545,10 @@ mod tests {
         }
 
         assert!(saw_ready, "expected session.ready");
-        assert!(saw_cursor, "expected decoupled cursor.state while video credit was starved");
+        assert!(
+            saw_cursor,
+            "expected decoupled cursor.state while video credit was starved"
+        );
         assert!(
             saw_video_after_credit,
             "expected H264_KEY after video credit resumed following CreditTimeout"
@@ -2315,7 +2603,16 @@ mod tests {
             (true, self.probe_permissions())
         }
         fn list_displays(&self) -> Vec<DisplayInfo> {
-            Vec::new()
+            // This backend captures and receives input on display 1.
+            vec![DisplayInfo {
+                id: 1,
+                index: 0,
+                name: "Test Display".into(),
+                width: 64,
+                height: 64,
+                scale_factor: 1.0,
+                primary: true,
+            }]
         }
         fn start_capture(
             &self,
@@ -2409,7 +2706,10 @@ mod tests {
                 stream_id,
                 payload: Bytes::from(payload),
             };
-            server_io.write_all(&encode_bus_frame(&open).unwrap()).await.unwrap();
+            server_io
+                .write_all(&encode_bus_frame(&open).unwrap())
+                .await
+                .unwrap();
         }
 
         async fn send(io: &mut tokio::io::DuplexStream, msg: HostControlMessage) {
@@ -2418,7 +2718,9 @@ mod tests {
                 stream_id: 2,
                 payload: Bytes::from(encode_control_message(&msg).unwrap()),
             };
-            io.write_all(&encode_bus_frame(&data).unwrap()).await.unwrap();
+            io.write_all(&encode_bus_frame(&data).unwrap())
+                .await
+                .unwrap();
         }
         fn key(action: rd_protocol::KeyAction) -> HostControlMessage {
             HostControlMessage::Input {
@@ -2433,6 +2735,7 @@ mod tests {
         struct Notices {
             bus: BusFrameDecoder,
             control: ControlMessageDecoder,
+            picture: bool,
         }
         impl Notices {
             /// Reads for `ms`, or until a notice came when `first` is set.
@@ -2448,17 +2751,25 @@ mod tests {
                 while let Ok(read) = tokio::time::timeout_at(end, io.read(&mut buf)).await {
                     for frame in self.bus.push(&buf[..read.unwrap()]).unwrap() {
                         assert_ne!(frame.frame_type, BusFrameType::End);
+                        if frame.frame_type == BusFrameType::Data && frame.stream_id == 4 {
+                            self.picture = true;
+                        }
                         if frame.frame_type != BusFrameType::Data || frame.stream_id != 2 {
                             continue;
                         }
-                        let messages =
-                            self.control.push::<PluginControlMessage>(&frame.payload).unwrap();
+                        let messages = self
+                            .control
+                            .push::<PluginControlMessage>(&frame.payload)
+                            .unwrap();
                         codes.extend(messages.into_iter().filter_map(|m| match m {
                             PluginControlMessage::Notice { code, .. } => Some(code),
                             _ => None,
                         }));
                     }
-                    if first && !codes.is_empty() {
+                    if first
+                        && !codes.is_empty()
+                        && (codes != [NoticeCode::ScreenSaverCleared] || self.picture)
+                    {
                         break;
                     }
                 }
@@ -2466,6 +2777,7 @@ mod tests {
             }
         }
         let mut notices = Notices {
+            picture: false,
             bus: BusFrameDecoder::new(),
             control: ControlMessageDecoder::new(),
         };
@@ -2497,8 +2809,13 @@ mod tests {
             [NoticeCode::ScreenSaverViewOnly]
         );
         assert_eq!(backend.closed.load(Ordering::SeqCst), 0);
-        send(&mut server_io, HostControlMessage::SessionSetMode { mode: SessionMode::Control })
-            .await;
+        send(
+            &mut server_io,
+            HostControlMessage::SessionSetMode {
+                mode: SessionMode::Control,
+            },
+        )
+        .await;
         assert_eq!(notices.read(&mut server_io, 200, false).await, []);
         backend.capture(CaptureEvent::Blocked);
         backend.capture(CaptureEvent::Frame(CapturedFrame::from_bgra(
@@ -2516,6 +2833,7 @@ mod tests {
             [NoticeCode::ScreenSaverCleared]
         );
         assert_eq!(backend.closed.load(Ordering::SeqCst), 1);
+        assert!(notices.picture);
 
         // A key release still goes through to an elevated window and proves nothing.
         backend.elevated.store(true, Ordering::SeqCst);
@@ -2803,10 +3121,13 @@ mod tests {
                         }
                     } else if frame.frame_type == BusFrameType::Data && frame.stream_id == 4 {
                         for pkt in vid_dec.push(&frame.payload).unwrap() {
-                            if matches!(pkt.header.frame_kind, FrameKind::H264Key | FrameKind::H264Delta)
-                            {
+                            if matches!(
+                                pkt.header.frame_kind,
+                                FrameKind::H264Key | FrameKind::H264Delta
+                            ) {
                                 let seq = pkt.header.seq;
-                                let wire_bytes = (rd_protocol::VIDEO_HEADER_BYTES + pkt.payload.len()) as u32;
+                                let wire_bytes =
+                                    (rd_protocol::VIDEO_HEADER_BYTES + pkt.payload.len()) as u32;
                                 media_frames.push((
                                     pkt.header.frame_kind,
                                     seq,
@@ -2854,7 +3175,9 @@ mod tests {
         assert_eq!(media_frames[1].2, 15_000);
         assert_eq!(media_frames[2].0, FrameKind::H264Delta);
         assert_eq!(media_frames[2].2, 15_000);
-        let refine_gap = media_frames[2].3.saturating_duration_since(media_frames[1].3);
+        let refine_gap = media_frames[2]
+            .3
+            .saturating_duration_since(media_frames[1].3);
         assert!(
             refine_gap >= Duration::from_millis(240),
             "static refinement should fire ~300ms after motion stops, got {refine_gap:?}"
@@ -2969,7 +3292,10 @@ mod tests {
             _local_cursor: bool,
             _cursor_images: bool,
         ) -> Result<(Box<dyn CaptureStream>, mpsc::Receiver<CaptureEvent>), String> {
-            self.capture_configs.lock().unwrap().push((width, height, fps));
+            self.capture_configs
+                .lock()
+                .unwrap()
+                .push((width, height, fps));
             let (_tx, rx) = mpsc::channel(4);
             Ok((
                 Box::new(RecordingCaptureStream {
@@ -3094,7 +3420,9 @@ mod tests {
                                 .push::<PluginControlMessage>(&frame.payload)
                                 .unwrap()
                             {
-                                if let PluginControlMessage::SessionReady { width, height, .. } = msg
+                                if let PluginControlMessage::SessionReady {
+                                    width, height, ..
+                                } = msg
                                 {
                                     ready_dims = Some((width, height));
                                 }
@@ -3107,10 +3435,9 @@ mod tests {
 
             if toggle_smooth_and_back {
                 for quality in [QualityPreset::Smooth, QualityPreset::Auto] {
-                    let wire = encode_control_message(&HostControlMessage::SessionSetQuality {
-                        quality,
-                    })
-                    .unwrap();
+                    let wire =
+                        encode_control_message(&HostControlMessage::SessionSetQuality { quality })
+                            .unwrap();
                     server_io
                         .write_all(
                             &encode_bus_frame(&BusFrame {
@@ -3133,7 +3460,12 @@ mod tests {
             }
 
             let wait_until = Instant::now() + Duration::from_secs(3);
-            while backend.capture_configs.lock().unwrap().last().map(|c| (c.0, c.1))
+            while backend
+                .capture_configs
+                .lock()
+                .unwrap()
+                .last()
+                .map(|c| (c.0, c.1))
                 != Some(ready_dims)
                 && Instant::now() < wait_until
             {
@@ -3233,7 +3565,9 @@ mod tests {
             _local_cursor: bool,
             _cursor_images: bool,
         ) -> Result<(Box<dyn CaptureStream>, mpsc::Receiver<CaptureEvent>), String> {
-            let (_tx, rx) = mpsc::channel(4);
+            let (tx, rx) = mpsc::channel(4);
+            tx.try_send(crate::display_switch_tests::picture(1, 1))
+                .unwrap();
             Ok((Box::new(ControlledCaptureStream), rx))
         }
         fn cursor_state(&self, _display_id: u32) -> Option<(f64, f64, bool, CursorShape)> {
@@ -3273,7 +3607,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn session_releases_held_modifiers_on_release_all_view_mode_pause_modmap_and_disconnect() {
+    async fn session_releases_held_modifiers_on_release_all_view_mode_pause_modmap_and_disconnect()
+    {
         let (client_io, mut server_io) = tokio::io::duplex(256 * 1024);
         let mut client = StreamBusClient::from_async_stream(client_io);
         let backend = TrackingInputBackend::new();
@@ -3331,7 +3666,7 @@ mod tests {
                 viewer_id: "v-keys".into(),
                 mode: SessionMode::Control,
                 quality: QualityPreset::Smooth,
-                codec: VideoCodec::H264,
+                codec: VideoCodec::Jpeg,
                 display_index: 0,
                 map_primary_modifier: true,
                 local_cursor: true,
@@ -3349,7 +3684,25 @@ mod tests {
             assert!(cond(), "timed out waiting for expected input tracker state");
         }
 
-        // Wait until session launches and first MetaLeft Down is tracked.
+        // Wait for the first media packet before sending input.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut bus = BusFrameDecoder::new();
+            let mut buf = [0; 8192];
+            loop {
+                let n = server_io.read(&mut buf).await.unwrap();
+                assert_ne!(n, 0);
+                if bus
+                    .push(&buf[..n])
+                    .unwrap()
+                    .iter()
+                    .any(|f| f.frame_type == BusFrameType::Data && f.stream_id == 4)
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
         server_io
             .write_all(&send_ctrl(&HostControlMessage::Input {
                 event: RemoteDesktopInputEvent::Key {

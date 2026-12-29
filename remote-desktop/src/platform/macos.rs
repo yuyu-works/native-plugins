@@ -12,16 +12,22 @@ use crate::encoder::{
     resize_bgra_if_needed, AsyncEncodedOutput, EncodeOptions, EncodeSubmitResult, EncodedFrame,
     FrameEncodeMeta, VideoEncoder,
 };
+use crate::keymap::{
+    w3c_code_to_macos_keycode, MAC_FLAG_ALTERNATE, MAC_FLAG_COMMAND, MAC_FLAG_CONTROL,
+    MAC_FLAG_SHIFT,
+};
 use crate::mac_input::{MacInput, MacKeyEvent};
 use crate::platform::{
     CaptureEvent, CaptureStream, CapturedFrame, FrameBacking, InputResult, PlatformBackend,
 };
+use rd_protocol::stdio::CoverRequest;
 use rd_protocol::{
     build_avcc_config, CursorShape, DisplayInfo, MouseButton, MouseButtonAction, PermissionKind,
     PermissionsState, RemoteDesktopInputEvent,
 };
+use rd_protocol::{ModifierKey, PluginStdioMessage};
 use std::collections::HashMap;
-use std::ffi::{c_char, c_void, CStr};
+use std::ffi::{c_char, c_void, CStr, CString};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc as std_mpsc, Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -56,6 +62,12 @@ extern "C" {
     fn kettu_rd_macos_init_main_thread();
     fn kettu_rd_macos_run_main_loop();
     fn kettu_rd_macos_stop_main_loop();
+    fn kettu_rd_macos_lock_screen();
+    fn kettu_rd_macos_is_locked() -> bool;
+    fn kettu_rd_macos_cover(
+        request: *const c_char,
+        callback: extern "C" fn(*const c_char),
+    ) -> *mut c_char;
 
     fn kettu_rd_macos_free_string(ptr: *mut c_char);
     fn kettu_rd_macos_free_bytes(ptr: *mut u8);
@@ -916,7 +928,80 @@ fn query_macos_cursor(display_id: u32, images: bool) -> CursorState {
     })
 }
 
+// One receiver for the lifetime of the helper. Never block the tap or AppKit on stdout.
+static COVER_EVENTS: std::sync::OnceLock<mpsc::UnboundedSender<PluginStdioMessage>> =
+    std::sync::OnceLock::new();
+
+extern "C" fn cover_event(line: *const c_char) {
+    if let Some(tx) = COVER_EVENTS.get() {
+        let data = unsafe { CStr::from_ptr(line) }.to_bytes();
+        if let Ok(event) = serde_json::from_slice(data) {
+            let _ = tx.send(event);
+        }
+    }
+}
+
+fn apply_cover(request: Option<&CStr>) -> super::CoverResult {
+    let json = request.map_or(std::ptr::null(), CStr::as_ptr);
+    let result = unsafe { kettu_rd_macos_cover(json, cover_event) };
+    if result.is_null() {
+        return Default::default();
+    }
+    let bytes = unsafe { CStr::from_ptr(result) }.to_bytes();
+    let status = serde_json::from_slice(bytes).unwrap_or_default();
+    unsafe { kettu_rd_macos_free_string(result) };
+    status
+}
+
+fn native_settings(request: &CoverRequest) -> serde_json::Value {
+    let shortcuts: Vec<_> = request
+        .pass_keys
+        .iter()
+        .filter_map(|key| {
+            let code = w3c_code_to_macos_keycode(&key.code)?;
+            let flags = key.modifiers.iter().fold(0, |flags, modifier| {
+                flags
+                    | match modifier {
+                        ModifierKey::Meta | ModifierKey::Primary => MAC_FLAG_COMMAND,
+                        ModifierKey::Ctrl => MAC_FLAG_CONTROL,
+                        ModifierKey::Alt => MAC_FLAG_ALTERNATE,
+                        ModifierKey::Shift => MAC_FLAG_SHIFT,
+                    }
+            });
+            Some(serde_json::json!({ "code": code, "flags": flags }))
+        })
+        .collect();
+    serde_json::json!({
+        "image": request.image,
+        "clock": request.clock,
+        "hint": request.hint,
+        "passRects": request.pass_rects,
+        "shortcuts": shortcuts,
+    })
+}
+
 impl PlatformBackend for MacOsBackend {
+    fn subscribe_cover_events(&self, tx: mpsc::UnboundedSender<PluginStdioMessage>) {
+        let _ = COVER_EVENTS.set(tx);
+    }
+
+    fn cover_screen(&self, request: &CoverRequest) -> super::CoverResult {
+        let json = CString::new(native_settings(request).to_string()).expect("JSON escapes NUL");
+        apply_cover(Some(&json))
+    }
+
+    fn uncover_screen(&self) -> super::CoverResult {
+        apply_cover(None)
+    }
+
+    fn lock_screen(&self) {
+        unsafe { kettu_rd_macos_lock_screen() }
+    }
+
+    fn lock_confirmed(&self) -> bool {
+        unsafe { kettu_rd_macos_is_locked() }
+    }
+
     fn platform_name(&self) -> &'static str {
         "darwin"
     }
@@ -1179,6 +1264,26 @@ impl PlatformBackend for MacOsBackend {
 mod tests {
     use super::*;
     use rd_protocol::parse_avcc_config;
+
+    #[test]
+    fn translates_cover_shortcuts_without_remapping_control() {
+        let request = serde_json::from_value(serde_json::json!({
+            "on": true,
+            "passKeys": [
+                {"code":"Period","modifiers":["ctrl","alt","meta"]},
+                {"code":"Unknown"},
+                {"code":"KeyA","modifiers":["primary","shift"]}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(
+            native_settings(&request)["shortcuts"],
+            serde_json::json!([
+                {"code":47, "flags": MAC_FLAG_CONTROL | MAC_FLAG_ALTERNATE | MAC_FLAG_COMMAND},
+                {"code":0, "flags": MAC_FLAG_COMMAND | MAC_FLAG_SHIFT}
+            ])
+        );
+    }
 
     #[test]
     fn side_buttons_keep_their_number_for_drags_and_releases() {
