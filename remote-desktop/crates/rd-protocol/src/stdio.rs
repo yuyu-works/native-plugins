@@ -1,6 +1,6 @@
 //! Stdio JSON-line control messages exchanged between Yuyu Code host and the Tier 3 plugin.
 
-use crate::control::{DisplayInfo, PermissionsState};
+use crate::control::{DisplayInfo, ModifierKey, PermissionsState};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -32,7 +32,19 @@ pub const PLUGIN_CAPABILITIES: &[&str] = &[
     // Only macOS can deliver native magnification gestures.
     #[cfg(target_os = "macos")]
     "input.zoom",
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    "screen.cover",
 ];
+
+/// The running OS may predate the APIs used by this binary.
+pub fn ready_capabilities(cover_supported: bool) -> Vec<String> {
+    PLUGIN_CAPABILITIES
+        .iter()
+        .copied()
+        .filter(|&name| cover_supported || name != "screen.cover")
+        .map(String::from)
+        .collect()
+}
 
 /// Version compiled from workspace `Cargo.toml`, as `rd.ready` reports it: without the build number.
 /// Yuyu Code sends no `input.releaseAll` to a binary that reports "1.1.2+2".
@@ -68,6 +80,61 @@ pub enum StartErrorCode {
     ProtocolUnsupported,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CoverClock {
+    pub date: String,
+    pub time: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CoverRect {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CoverKey {
+    pub code: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub modifiers: Vec<ModifierKey>,
+}
+
+/// Each request replaces the previous settings for the entire machine.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CoverRequest {
+    pub on: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub clock: Option<CoverClock>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pass_rects: Vec<CoverRect>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pass_keys: Vec<CoverKey>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lock_if_host_gone: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CoverState {
+    pub ok: bool,
+    pub displays: Vec<u32>,
+    pub input_blocked: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum LocalInputKind {
+    Move,
+    Press,
+}
+
 /// Messages sent from the Yuyu Code Host on `stdin` (one JSON object per line).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type")]
@@ -81,6 +148,12 @@ pub enum HostStdioMessage {
     },
     #[serde(rename = "rd.probe")]
     RdProbe { id: Value },
+    #[serde(rename = "rd.cover")]
+    RdCover {
+        id: Value,
+        #[serde(flatten)]
+        request: CoverRequest,
+    },
     #[serde(rename = "rd.requestPermission")]
     RdRequestPermission { id: Value, permission: PermissionKind },
     #[serde(rename = "rd.disconnectAll")]
@@ -93,6 +166,20 @@ pub enum HostStdioMessage {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum PluginStdioMessage {
+    #[serde(rename = "rd.cover.result", rename_all = "camelCase")]
+    RdCoverResult {
+        id: Value,
+        #[serde(flatten)]
+        state: CoverState,
+        image_failed: bool,
+    },
+    #[serde(rename = "rd.cover.state")]
+    RdCoverState {
+        #[serde(flatten)]
+        state: CoverState,
+    },
+    #[serde(rename = "rd.localInput")]
+    RdLocalInput { kind: LocalInputKind },
     #[serde(rename = "rd.ready", rename_all = "camelCase")]
     RdReady {
         version: String,
@@ -148,6 +235,55 @@ impl PluginStdioMessage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ready_omits_only_cover_when_unavailable() {
+        assert_eq!(ready_capabilities(true), PLUGIN_CAPABILITIES);
+        let without: Vec<_> = PLUGIN_CAPABILITIES
+            .iter()
+            .copied()
+            .filter(|&cap| cap != "screen.cover")
+            .collect();
+        assert_eq!(ready_capabilities(false), without);
+    }
+
+    #[test]
+    fn screen_cover_messages_round_trip() {
+        use serde_json::json;
+        for wire in [
+            json!({"type":"rd.cover","id":7,"on":true,"image":"/cover.jpg",
+                "clock":{"date":"12月28日 周一","time":"12:46"},"hint":"点一下结束预览",
+                "passRects":[{"x":-560.5,"y":0.0,"width":320.0,"height":44.0}],
+                "passKeys":[{"code":"Period","modifiers":["ctrl","alt","meta"]}],
+                "lockIfHostGone":true}),
+            json!({"type":"rd.cover","id":"off","on":false}),
+            json!({"type":"rd.cover","id":8,"on":true}),
+        ] {
+            let mut newer = wire.clone();
+            newer["future"] = json!(true);
+            if let Some(clock) = newer.get_mut("clock") {
+                clock["extra"] = json!(0);
+            }
+            let msg: HostStdioMessage = serde_json::from_value(newer).unwrap();
+            assert_eq!(serde_json::to_value(msg).unwrap(), wire);
+        }
+        for wire in [
+            json!({"type":"rd.cover.result","id":7,"ok":true,"displays":[1,5],
+                "inputBlocked":true,"imageFailed":false}),
+            json!({"type":"rd.cover.state","ok":false,"displays":[1],"inputBlocked":true}),
+            json!({"type":"rd.localInput","kind":"press"}),
+            json!({"type":"rd.localInput","kind":"move"}),
+        ] {
+            let mut newer = wire.clone();
+            newer["extra"] = json!(null);
+            let msg: PluginStdioMessage = serde_json::from_value(newer).unwrap();
+            assert_eq!(serde_json::to_value(msg).unwrap(), wire);
+        }
+        assert_eq!(
+            PLUGIN_CAPABILITIES.contains(&"screen.cover"),
+            cfg!(any(target_os = "macos", target_os = "windows"))
+        );
+    }
 
     #[test]
     fn parses_kettu_handshake_and_requests() {
@@ -245,6 +381,9 @@ mod tests {
         ];
         if cfg!(target_os = "macos") {
             expected.push("input.zoom");
+        }
+        if cfg!(any(target_os = "macos", target_os = "windows")) {
+            expected.push("screen.cover");
         }
         assert_eq!(v["capabilities"], serde_json::json!(expected));
         assert_eq!(v["hardwareEncoder"], true);

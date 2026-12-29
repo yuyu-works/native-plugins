@@ -113,6 +113,13 @@ impl CaptureFeed {
         self.target.fps
     }
 
+    /// The current target emitted Waiting and has not produced a picture or reported Lost.
+    pub fn first_frame_overdue(&self) -> bool {
+        self.wait
+            .as_ref()
+            .is_some_and(|wait| wait.tell_at.is_none() && !wait.lost_told)
+    }
+
     /// Asks for `target`. Returns whether that is another display, whose first picture is to come.
     pub fn set_target(&mut self, target: CaptureTarget) -> bool {
         let switched = target.display_id != self.target.display_id;

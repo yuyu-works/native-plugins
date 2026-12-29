@@ -59,7 +59,18 @@ public func kettu_rd_macos_run_main_loop() {
         if shouldStop {
             break
         }
-        _ = CFRunLoopRunInMode(.defaultMode, 0.25, false)
+        if ScreenCover.pumpEvents {
+            // A bare CFRunLoop does not dispatch panel clicks when the event tap is unavailable.
+            autoreleasepool {
+                if let event = NSApp.nextEvent(matching: .any, until: Date(timeIntervalSinceNow: 0.02),
+                                               inMode: .default, dequeue: true) {
+                    NSApp.sendEvent(event)
+                }
+                NSApp.updateWindows()
+            }
+        } else {
+            _ = CFRunLoopRunInMode(.defaultMode, 0.25, false)
+        }
     }
     state.lock.lock()
     state.active = false
@@ -360,12 +371,17 @@ private final class SCCaptureSession: NSObject, SCStreamOutput, SCStreamDelegate
                 return
             }
 
-            let filter = SCContentFilter(display: display, excludingWindows: [])
-            let cfg = self.makeConfig()
-            let scStream = SCStream(filter: filter, configuration: cfg, delegate: self)
+            guard let scStream = CoverFilters.shared.makeStream(
+                content: content, display: display, config: self.makeConfig(), delegate: self
+            ) else {
+                // The cover is newer than this snapshot. Retry instead of capturing the panels.
+                sem.signal()
+                return
+            }
             do {
                 try scStream.addStreamOutput(self, type: .screen, sampleHandlerQueue: self.queue)
             } catch {
+                CoverFilters.shared.remove(scStream)
                 fputs("[yuyu-remote-desktop] SCStream.addStreamOutput error: \(error.localizedDescription)\n", stderr)
                 sem.signal()
                 return
@@ -373,6 +389,7 @@ private final class SCCaptureSession: NSObject, SCStreamOutput, SCStreamDelegate
 
             scStream.startCapture { [weak self] startErr in
                 if let startErr {
+                    CoverFilters.shared.remove(scStream)
                     fputs("[yuyu-remote-desktop] SCStream.startCapture error: \(startErr.localizedDescription)\n", stderr)
                 } else if let self {
                     var shouldStopOrphan = false
@@ -387,6 +404,7 @@ private final class SCCaptureSession: NSObject, SCStreamOutput, SCStreamDelegate
                     }
                     self.lock.unlock()
                     if shouldStopOrphan {
+                        CoverFilters.shared.remove(scStream)
                         scStream.stopCapture { _ in }
                     }
                 }
@@ -411,6 +429,7 @@ private final class SCCaptureSession: NSObject, SCStreamOutput, SCStreamDelegate
             }
             lock.unlock()
             if let orphan {
+                CoverFilters.shared.remove(orphan)
                 orphan.stopCapture { _ in }
             }
         }
@@ -465,6 +484,7 @@ private final class SCCaptureSession: NSObject, SCStreamOutput, SCStreamDelegate
         lock.unlock()
 
         if let current {
+            CoverFilters.shared.remove(current)
             let sem = DispatchSemaphore(value: 0)
             current.stopCapture { _ in sem.signal() }
             _ = sem.wait(timeout: .now() + .seconds(2))
@@ -566,6 +586,7 @@ private final class SCCaptureSession: NSObject, SCStreamOutput, SCStreamDelegate
     }
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {
+        CoverFilters.shared.remove(stream)
         callbackLock.lock()
         defer { callbackLock.unlock() }
         guard !callbackInvalidated, let ud = userData else { return }

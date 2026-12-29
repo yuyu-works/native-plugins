@@ -11,6 +11,12 @@
 
 #![cfg(target_os = "windows")]
 
+#[path = "windows_cover.rs"]
+mod cover;
+#[cfg(test)]
+#[path = "windows_cover_live.rs"]
+mod live;
+
 use crate::cursor::{CursorImage, CursorState};
 use crate::encoder::{
     bgra_to_nv12, resize_bgra_if_needed, AsyncEncodedOutput, EncodeOptions, EncodedFrame,
@@ -1671,7 +1677,7 @@ fn mouse_input(
                 mouseData: mouse_data,
                 dwFlags: flags,
                 time: 0,
-                dwExtraInfo: 0,
+                dwExtraInfo: cover::input::tag(),
             },
         },
     }
@@ -1697,7 +1703,7 @@ fn key_input(vk: u16, scan: u16, flags: KEYBD_EVENT_FLAGS) -> INPUT {
                 wScan: scan,
                 dwFlags: flags,
                 time: 0,
-                dwExtraInfo: 0,
+                dwExtraInfo: cover::input::tag(),
             },
         },
     }
@@ -1715,17 +1721,111 @@ fn win_key_event_to_input(ev: WinKeyEvent) -> INPUT {
     key_input(ev.spec.vk, scan, flags)
 }
 
+// Low bit is down. The counter also detects an entire click or chord
+// delivered while the input thread reads Windows' asynchronous state.
+static VIEWER_KEYS: Mutex<[u32; 256]> = Mutex::new([0; 256]);
+
+fn viewer_key(input: &INPUT) -> Option<(usize, bool)> {
+    unsafe {
+        if input.r#type == INPUT_KEYBOARD {
+            let key = input.Anonymous.ki;
+            let vk = key.wVk.0 as usize;
+            return (1..256)
+                .contains(&vk)
+                .then_some((vk, !key.dwFlags.contains(KEYEVENTF_KEYUP)));
+        }
+        if input.r#type != INPUT_MOUSE {
+            return None;
+        }
+        let mouse = input.Anonymous.mi;
+        for (button, down, up) in [
+            (1, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
+            (2, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
+            (4, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
+            (
+                if mouse.mouseData == u32::from(XBUTTON1) {
+                    5
+                } else {
+                    6
+                },
+                MOUSEEVENTF_XDOWN,
+                MOUSEEVENTF_XUP,
+            ),
+        ] {
+            if mouse.dwFlags.contains(down) || mouse.dwFlags.contains(up) {
+                return Some((button, mouse.dwFlags.contains(down)));
+            }
+        }
+        None
+    }
+}
+
 fn send_inputs(inputs: &[INPUT]) {
     if inputs.is_empty() {
         return;
     }
-    unsafe {
-        SendInput(inputs, size_of::<INPUT>() as i32);
+    if !inputs.iter().any(|i| viewer_key(i).is_some()) {
+        unsafe {
+            SendInput(inputs, size_of::<INPUT>() as i32);
+        }
+        return;
     }
+    // Serialize viewer batches, including disconnect releases. Neither
+    // the hook thread nor local shortcut replay takes this lock.
+    static SENDER: Mutex<()> = Mutex::new(());
+    let _sender = SENDER.lock().unwrap_or_else(|e| e.into_inner());
+    // Never hold the snapshot lock through SendInput: it can wait for
+    // the low-level hook thread. Only publish releases after delivery.
+    let before = {
+        let mut keys = VIEWER_KEYS.lock().unwrap_or_else(|e| e.into_inner());
+        let before = *keys;
+        for (vk, down) in inputs.iter().filter_map(viewer_key) {
+            if down {
+                keys[vk] = keys[vk].wrapping_add(2) | 1;
+            }
+        }
+        before
+    };
+    let sent = unsafe { SendInput(inputs, size_of::<INPUT>() as i32) } as usize;
+    let mut keys = VIEWER_KEYS.lock().unwrap_or_else(|e| e.into_inner());
+    // Undo speculative presses on failure, then apply the delivered prefix
+    // in order (one batch may contain both releases and new presses).
+    if sent < inputs.len() {
+        for (vk, _) in inputs[sent..].iter().filter_map(viewer_key) {
+            keys[vk] = (keys[vk] & !1) | (before[vk] & 1);
+        }
+    }
+    for (vk, down) in inputs[..sent].iter().filter_map(viewer_key) {
+        keys[vk] = (keys[vk] & !1) | u32::from(down);
+    }
+}
+
+/// GetVersionEx can report the manifest compatibility version. An unknown
+/// build must never opt into capture exclusion.
+pub fn cover_supported() -> bool {
+    use windows::core::{s, w};
+    use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+    use windows::Win32::System::SystemInformation::OSVERSIONINFOW;
+
+    fn build() -> Option<u32> {
+        let mut info = OSVERSIONINFOW {
+            dwOSVersionInfoSize: size_of::<OSVERSIONINFOW>() as u32,
+            ..Default::default()
+        };
+        unsafe {
+            let module = GetModuleHandleW(w!("ntdll.dll")).ok()?;
+            let address = GetProcAddress(module, s!("RtlGetVersion"))?;
+            let version: unsafe extern "system" fn(*mut OSVERSIONINFOW) -> i32 =
+                std::mem::transmute(address);
+            (version(&mut info) == 0).then_some(info.dwBuildNumber)
+        }
+    }
+    super::windows_cover_rules::supported(build())
 }
 
 /// Production Windows native backend.
 pub struct WindowsBackend {
+    cover: cover::Cover,
     self_elevated: bool,
     hardware_encoder_available: bool,
     input_tracker: Mutex<WindowsInputTracker>,
@@ -1762,6 +1862,7 @@ impl WindowsBackend {
         Self {
             self_elevated,
             hardware_encoder_available,
+            cover: cover::Cover::default(),
             input_tracker: Mutex::new(WindowsInputTracker::new()),
             clicks: Mutex::new(WinClicks::default()),
         }
@@ -1795,6 +1896,47 @@ impl Drop for WindowsBackend {
 }
 
 impl PlatformBackend for WindowsBackend {
+    fn subscribe_cover_events(&self, tx: mpsc::UnboundedSender<rd_protocol::PluginStdioMessage>) {
+        self.cover.subscribe(tx, self.self_elevated);
+    }
+
+    fn cover_screen(&self, request: &rd_protocol::stdio::CoverRequest) -> super::CoverResult {
+        self.cover.apply(Some(request))
+    }
+
+    fn uncover_screen(&self) -> super::CoverResult {
+        self.cover.apply(None)
+    }
+
+    fn lock_screen(&self) {
+        use windows::Win32::Foundation::{LPARAM, WPARAM};
+        use windows::Win32::System::Shutdown::LockWorkStation;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            PostMessageW, HWND_BROADCAST, SC_MONITORPOWER, WM_SYSCOMMAND,
+        };
+        let start = Instant::now();
+        let mut warned = false;
+        super::windows_cover_rules::retry_lock(
+            || {
+                let locked = windows_saver::session_locked() == Some(true);
+                ((start.elapsed().as_millis() / 100) as u64, locked)
+            },
+            || unsafe { let _ = LockWorkStation(); },
+            || {
+                if !warned {
+                    eprintln!("[yuyu-remote-desktop] session lock not confirmed, retrying");
+                    warned = true;
+                }
+                unsafe {
+                    let _ = PostMessageW(
+                        HWND_BROADCAST, WM_SYSCOMMAND, WPARAM(SC_MONITORPOWER as usize), LPARAM(2),
+                    );
+                }
+            },
+            || std::thread::sleep(Duration::from_millis(100)),
+        );
+    }
+
     fn platform_name(&self) -> &'static str {
         "win32"
     }

@@ -31,6 +31,7 @@ fn pipeline_with_backend(
         cursor_images: false,
     };
     let pipeline = ViewerPipeline {
+        display_stage: DisplayStage::AwaitingPicture,
         bus: StreamBusClient::from_async_stream(client).handle,
         video_stream_id: 4,
         ctrl_out_tx,
@@ -558,4 +559,98 @@ async fn sixty_captures_per_second_supply_the_latest_picture_at_30_and_24_fps() 
         }
         assert_eq!(sent, fps);
     }
+}
+
+#[tokio::test]
+async fn a_slow_initial_keyframe_keeps_only_the_latest_tail_picture() {
+    let (mut p, mut queue, _) = pipeline();
+    p.on_captured_frame(picture(1), false);
+    let EncoderWorkerCmd::Encode { options, .. } = queue.try_recv().unwrap() else {
+        panic!("missing first frame");
+    };
+    assert!(options.force_keyframe);
+
+    // The first encode is still outstanding when two more deadlines pass.
+    let due = p.next_due;
+    for n in 2..=3 {
+        p.pending_frame = Some(picture(n));
+        p.flush_pending_frame_at(due + p.abr.frame_interval() * (n as u32 - 2));
+        assert!(queue.try_recv().is_err(), "requested a second initial IDR");
+    }
+
+    p.request_keyframe();
+    assert!(queue.try_recv().is_err(), "duplicated the initial IDR");
+    p.encoder_worker.mark_output_received();
+    let sent = due + p.abr.frame_interval() * 2;
+    p.abr.on_media_frame_sent(1, 1024, true, true, sent);
+    p.flush_pending_frame_at(sent);
+    let EncoderWorkerCmd::Encode { frame, options, .. } = queue.try_recv().unwrap() else {
+        panic!("missing tail frame");
+    };
+    assert_eq!(frame.timestamp_us, 3);
+    assert!(!options.force_keyframe);
+}
+
+#[tokio::test]
+async fn automatic_pause_keeps_the_newest_capture_for_resume() {
+    let (mut p, mut queue, _) = pipeline();
+    p.on_captured_frame(picture(1), false);
+    queue.try_recv().unwrap();
+    p.on_captured_frame(picture(2), true);
+    p.abr.set_paused(true);
+    p.pause_encoding();
+    p.encoder_worker.mark_output_received();
+    p.abr.set_paused(false);
+    p.replay_latest();
+    let EncoderWorkerCmd::Encode { frame, options, .. } = queue.try_recv().unwrap() else {
+        panic!("missing resume frame");
+    };
+    assert!(options.force_keyframe);
+    assert_eq!(frame.timestamp_us, 2);
+}
+
+#[tokio::test]
+async fn empty_initial_callback_retries_the_latest_capture() {
+    for newer in [false, true] {
+        let (mut p, mut queue, _) = pipeline();
+        let state = Mutex::new(InputRoutingState::new(
+            SessionMode::Control,
+            p.displays.clone(),
+            0,
+            false,
+        ));
+        p.on_captured_frame(picture(1), false);
+        let EncoderWorkerCmd::Encode { meta, .. } = queue.try_recv().unwrap() else {
+            panic!("missing first frame");
+        };
+        if newer {
+            p.on_captured_frame(picture(2), true);
+            p.request_keyframe();
+        }
+        let out = AsyncEncodedOutput {
+            frame: None,
+            meta,
+            encoded_at: Instant::now(),
+        };
+        assert!(p.handle_encoded_output(out, &state).await);
+        assert!(state.lock().unwrap().route().is_none());
+        p.flush_pending_frame_at(Instant::now() + Duration::from_secs(1));
+        let EncoderWorkerCmd::Encode { frame, options, .. } = queue.try_recv().unwrap() else {
+            panic!("missing retry");
+        };
+        assert!(options.force_keyframe);
+        assert_eq!(frame.timestamp_us, if newer { 2 } else { 1 });
+    }
+}
+
+#[tokio::test]
+async fn a_static_first_sample_can_start_video_even_without_dirty_rects() {
+    let (mut p, mut queue, _) = pipeline();
+    let mut frame = picture(1);
+    Arc::get_mut(&mut frame).unwrap().dirty_hint = Some(false);
+    p.on_captured_frame(frame, false);
+    let EncoderWorkerCmd::Encode { options, meta, .. } = queue.try_recv().unwrap() else {
+        panic!("missing first frame");
+    };
+    assert!(options.force_keyframe && meta.emit_config);
 }

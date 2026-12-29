@@ -1,7 +1,7 @@
 {
   "id": "sh.kettu.remote-desktop",
   "name": "Remote Desktop",
-  "version": "1.1.5",
+  "version": "1.1.6",
   "publisher": "@yuyu-works",
   "official": true,
   "runtimeTier": 3,
@@ -43,7 +43,7 @@
     }
   },
   "releaseNotes": {
-    "en": "With Yuyu Code 0.2.16 or later on the device you’re viewing from, you can use the side buttons on your mouse to go back and forward on the remote computer. If you’re controlling a Mac, pinch on your trackpad to zoom in or out in the frontmost window, just as you would on that Mac’s own trackpad. Slow scrolling now registers on both Mac and Windows, even without updating the viewer. With HDR on in Windows, several CPU cores now share the work of converting each frame to save time on 4K displays. In Auto mode, picture quality drops only if the connection stays slow. A brief hiccup won’t affect it.",
-    "zh-CN": "看远程桌面的设备用鱼鱼 Code 0.2.16 或更新的版本时，按鼠标侧键就能在对面后退、前进。如果对面是 Mac，在触控板上捏合，就能在那边最前面的窗口里缩放，跟用那台 Mac 自己的触控板一样。无论对面是 Mac 还是 Windows，慢慢滚动时也不会再漏掉细小的动作。这项改动不用更新看远程桌面的设备。Windows 开着 HDR 时，几个处理器核心一起换算画面，4K 屏上更省时间。网络抖一下，自动画质不会跟着降。一直慢才会降。"
+    "en": "Yuyu Code can now cover this computer’s screens with a picture while you control it from another device, so people nearby can’t see what you’re doing. The picture never appears in the video you’re watching, and the keyboard, mouse and trackpad at this computer don’t reach your apps while it’s up. When you take the computer back, it locks before the picture comes down. For now this is for Mac only, with a version of Yuyu Code that has the privacy screen. After you switch displays, clicks and keys now wait for the new display’s picture, so they can’t land on the wrong one.",
+    "zh-CN": "远程控制这台电脑时，鱼鱼 Code 可以用一张图片盖住它的每块屏幕，旁边的人看不到你在做什么。你看到的画面里不会有这张图片；盖着的时候，这台电脑的键盘、鼠标和触控板也点不到应用。拿回电脑时，先锁屏，再撤掉图片。现在只有 Mac 能用，要配合带「隐私屏」的鱼鱼 Code。换显示器以后，点按和按键会先等到那块屏的画面，不会点错屏。"
   }
 }

@@ -265,14 +265,14 @@ dependencies = [
 
 [[package]]
 name = "rd-abr"
-version = "1.1.5"
+version = "1.1.6"
 dependencies = [
  "rd-protocol",
 ]
 
 [[package]]
 name = "rd-ipc"
-version = "1.1.5"
+version = "1.1.6"
 dependencies = [
  "bytes",
  "rd-protocol",
@@ -283,7 +283,7 @@ dependencies = [
 
 [[package]]
 name = "rd-protocol"
-version = "1.1.5"
+version = "1.1.6"
 dependencies = [
  "bytes",
  "serde",
@@ -641,7 +641,7 @@ dependencies = [
 
 [[package]]
 name = "yuyu-remote-desktop"
-version = "1.1.5"
+version = "1.1.6"
 dependencies = [
  "bytes",
  "fast_image_resize",

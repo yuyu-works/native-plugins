@@ -16,6 +16,9 @@ mod windows_saver;
 #[cfg(any(target_os = "windows", test))]
 mod windows_cursor;
 
+#[cfg(any(target_os = "windows", test))]
+mod windows_cover_rules;
+
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
 pub mod stub;
 
@@ -23,6 +26,7 @@ use crate::cursor::CursorState;
 use crate::encoder::{AsyncEncodedOutput, VideoEncoder};
 use crate::screen_saver::ScreenSaverState;
 use crate::uipi::ForegroundAccess;
+use rd_protocol::stdio::{CoverRequest, CoverState};
 use rd_protocol::{
     CursorShape, DisplayInfo, PermissionKind, PermissionsState, RemoteDesktopInputEvent,
 };
@@ -133,6 +137,14 @@ pub enum InputResult {
     PermissionDenied(String),
 }
 
+#[derive(Default, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CoverResult {
+    #[serde(flatten)]
+    pub state: CoverState,
+    pub image_failed: bool,
+}
+
 /// Cross-platform native remote desktop backend trait.
 pub trait PlatformBackend: Send + Sync {
     fn platform_name(&self) -> &'static str;
@@ -140,6 +152,23 @@ pub trait PlatformBackend: Send + Sync {
     fn probe_permissions(&self) -> PermissionsState;
     fn request_permission(&self, permission: PermissionKind) -> (bool, PermissionsState);
     fn list_displays(&self) -> Vec<DisplayInfo>;
+
+    fn subscribe_cover_events(&self, _tx: mpsc::UnboundedSender<rd_protocol::PluginStdioMessage>) {}
+
+    fn cover_screen(&self, _request: &CoverRequest) -> CoverResult {
+        CoverResult::default()
+    }
+
+    fn uncover_screen(&self) -> CoverResult {
+        CoverResult::default()
+    }
+
+    fn lock_screen(&self) {}
+
+    #[cfg(any(target_os = "macos", all(test, not(target_os = "windows"))))]
+    fn lock_confirmed(&self) -> bool {
+        false
+    }
 
     /// Captures `display_id` and no other display: an error when the OS does not offer it for now.
     fn start_capture(

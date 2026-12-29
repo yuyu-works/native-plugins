@@ -37,7 +37,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SYSTEM_PARAMETERS_INFO_ACTION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WM_CLOSE,
 };
 
-fn system_flag(action: SYSTEM_PARAMETERS_INFO_ACTION) -> Option<bool> {
+pub(super) fn system_flag(action: SYSTEM_PARAMETERS_INFO_ACTION) -> Option<bool> {
     let mut value = BOOL(0);
     unsafe {
         SystemParametersInfoW(
@@ -51,7 +51,7 @@ fn system_flag(action: SYSTEM_PARAMETERS_INFO_ACTION) -> Option<bool> {
     Some(value.as_bool())
 }
 
-fn session_locked() -> Option<bool> {
+pub(super) fn session_locked() -> Option<bool> {
     let mut buffer = PWSTR::null();
     let mut bytes = 0u32;
     unsafe {
@@ -88,7 +88,7 @@ pub fn screen_saver_state() -> ScreenSaverState {
     classify_running(system_flag(SPI_GETSCREENSAVESECURE), session_locked())
 }
 
-fn program_of(hwnd: HWND) -> Option<String> {
+pub(super) fn program_of(hwnd: HWND) -> Option<String> {
     let mut pid = 0u32;
     unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
     if pid == 0 {
