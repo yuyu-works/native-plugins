@@ -39,6 +39,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
+name = "cmake"
+version = "0.1.58"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c0f78a02292a74a88ac736019ab962ece0bc380e3f977bf72e376c5d78ff0678"
+dependencies = [
+ "cc",
+]
+
+[[package]]
 name = "crossbeam-deque"
 version = "0.8.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -214,10 +223,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "opusic-sys"
+version = "0.7.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7c7b752cb64088a92cecccb3de3a6f23db8c237faa3ed2191f3ba4479af91532"
+dependencies = [
+ "cmake",
+ "pkg-config",
+]
+
+[[package]]
 name = "pin-project-lite"
 version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
+
+[[package]]
+name = "pkg-config"
+version = "0.3.34"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
 name = "proc-macro2"
@@ -265,14 +290,14 @@ dependencies = [
 
 [[package]]
 name = "rd-abr"
-version = "1.1.6"
+version = "1.1.7"
 dependencies = [
  "rd-protocol",
 ]
 
 [[package]]
 name = "rd-ipc"
-version = "1.1.6"
+version = "1.1.7"
 dependencies = [
  "bytes",
  "rd-protocol",
@@ -283,7 +308,7 @@ dependencies = [
 
 [[package]]
 name = "rd-protocol"
-version = "1.1.6"
+version = "1.1.7"
 dependencies = [
  "bytes",
  "serde",
@@ -641,13 +666,15 @@ dependencies = [
 
 [[package]]
 name = "yuyu-remote-desktop"
-version = "1.1.6"
+version = "1.1.7"
 dependencies = [
  "bytes",
+ "cc",
  "fast_image_resize",
  "jpeg-encoder",
  "openh264",
  "openh264-sys2",
+ "opusic-sys",
  "rayon",
  "rd-abr",
  "rd-ipc",

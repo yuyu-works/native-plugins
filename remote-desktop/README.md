@@ -22,6 +22,10 @@ Streams multi-display desktop video over Yuyu Code's local `0600` binary Stream 
   - The taskbar was below the panel in the hosted test. Start, notifications, Task View, exclusive full-screen games and other system surfaces can appear above it. The panel cannot cover the [secure desktop](https://learn.microsoft.com/windows/security/application-security/application-control/user-account-control/how-it-works) used for sign-in and some UAC prompts. Do not rely on it to hide the dimmed background.
   - Pointer movement, volume keys, permitted shortcuts and clicks in `passRects` remain available. Windows can handle touch, pen and multi-finger gestures outside the keyboard and mouse hooks. Touch input can operate windows underneath the cover. Check `inputBlocked` when an elevated window comes to the foreground or a hook fails. The owner can disconnect from the host bar or lock the workstation. With `lockIfHostGone`, the helper checks for a confirmed session lock after EOF or `quit`. If policy prevents locking, it also requests display sleep and releases the desktop within ten seconds.
 - `rd.ready` carries `protocolVersion` and `capabilities`, the names of what the binary can do beyond protocol 4. An app sends nothing beyond protocol 4 that is not named there, and an app that does not read the field is served as before. Names are never renamed or dropped.
+- `capture.pause` lets native Mac capture report changes on `rd/control`. On `capture.paused`, the host pauses video and input. The helper waits for a stable desktop or a lock screen covering every display. It then starts a new stream and sends a complete picture with fresh decoder configuration. `capture.resumed` identifies the first picture by `seq` and reports `locked`, `displayId` and `displayIndex`.
+  - After five attempts or 30 seconds, the helper retries every 15 seconds while the source is ready. The same pause and waiting notice cover these retries. Display sleep, lock transitions and unknown states suspend retries. The synthetic video source omits this capability.
+- `audio.capture` lets the host open one shared `rd/audio` stream on macOS 13 or later and Windows. Open it on demand with `{"viewerId":"…","v":1}` in the stream metadata. The helper encodes system output as stereo Opus at 48 kHz in 20 ms packets. The host cancels the stream when the last listener leaves.
+  - Audio has its own capture source and flow control. Video pauses, restarts and retries leave an open audio stream in place. The OS can suspend or end audio capture independently. A native audio error ends only the audio stream. After a gap, the first packet sets bit 0 of the flags byte.
 - `input.clicks`: a `mouseButton` event may say in `clicks` which click in a row it is, 1 to 9, and macOS and Windows are made to count the same. A value outside of that is taken for none. Without it, every press is a first click on macOS and Windows counts by itself, as before; the binary does not count by time, because older apps send a `doubleClick` on top of the two presses of a real one.
 - `input.sideButtons`: macOS and Windows accept `back` and `forward` as `mouseButton.button` values. Held side buttons are released along with the other buttons when control ends.
 - `input.zoom`: macOS accepts native magnification gestures, for example `{"kind":"zoom","phase":"change","amount":0.05,"x":0.5,"y":0.5}`. Send `begin` and `end` with zero amount. Each `change` gives the fractional change for that event (0.05 zooms in 5%, -0.05 zooms out 5%). As with `wheel`, omit both coordinates to use the current pointer position. A missing `begin` is supplied before the first change. Releasing all inputs, switching to view mode or disconnecting ends an open gesture. Windows ignores `zoom`.
@@ -36,6 +40,7 @@ Streams multi-display desktop video over Yuyu Code's local `0600` binary Stream 
 ### Prerequisites
 
 - Rust stable toolchain (`rustc` / `cargo`)
+- CMake for the bundled Opus encoder
 - Node.js 22+
 - macOS: Xcode Command Line Tools (`xcode-select --install`); for `--universal`, install both `aarch64-apple-darwin` and `x86_64-apple-darwin` targets via `rustup`.
 - Windows: MSVC C++ Build Tools and the Windows SDK (`rc.exe` embeds the fish icon and file properties).
@@ -51,11 +56,11 @@ Streams multi-display desktop video over Yuyu Code's local `0600` binary Stream 
 (cd remote-desktop && mkdir -p target && rustc --test src/platform/windows_cover_rules.rs -o target/cover-rules && target/cover-rules)
 
 # Check macOS cursor recognition and PNG encoding without changing the system cursor
-(cd remote-desktop && mkdir -p target && swiftc -O -parse-as-library native/macos/{KettuRDBridge,CoverLock,CoverInput,CoverFilters,CoverPanel,ScreenCover,CursorTests}.swift -o target/cursor-tests && target/cursor-tests)
+(cd remote-desktop && mkdir -p target && swiftc -O -parse-as-library native/macos/{KettuRDBridge,CoverLock,CaptureState,CoverInput,CoverFilters,CoverPanel,ScreenCover,CursorTests}.swift -o target/cursor-tests && target/cursor-tests)
 
 # Check cover input rules and throttling without opening a window.
 # The remote-desktop-mac workflow separately opts into live tests on a hosted Mac.
-(cd remote-desktop && mkdir -p target && swiftc -O -assert-config Debug -parse-as-library native/macos/{KettuRDBridge,CoverLock,CoverInput,CoverFilters,CoverPanel,ScreenCover,CoverTests}.swift -o target/cover-tests && target/cover-tests)
+(cd remote-desktop && mkdir -p target && swiftc -O -assert-config Debug -parse-as-library native/macos/{KettuRDBridge,CoverLock,CaptureState,CoverInput,CoverFilters,CoverPanel,ScreenCover,CoverTests}.swift -o target/cover-tests && target/cover-tests)
 
 # Build host release binary (+ isolated macOS Yuyu Code Remote Desktop.app helper bundle on macOS)
 node remote-desktop/build.mjs remote-desktop/out --app-bundle
@@ -71,4 +76,4 @@ KETTU_RD_BIN=remote-desktop/out/yuyu-remote-desktop node --test test/remote-desk
 
 [AGPL-3.0](./LICENSE) (native binary crate `yuyu-remote-desktop` and its workspace crates are licensed under `AGPL-3.0-only`).
 
-The binary compiles Cisco's OpenH264 from source and links it in, under its BSD-2-Clause license. `THIRD_PARTY_NOTICES.md` holds that license and those of the Rust crates the binary is built from, and `yuyu-remote-desktop --licenses` prints it. After a change to `Cargo.lock`, rewrite it with `node remote-desktop/scripts/third-party-notices.mjs`; `node --test test/remote-desktop-notices.test.mjs` fails until then.
+The binary links Cisco's OpenH264 and Opus from source. `THIRD_PARTY_NOTICES.md` includes their licenses and those of the Rust crates. Run `yuyu-remote-desktop --licenses` to print the notices. After a change to `Cargo.lock`, regenerate them with `node remote-desktop/scripts/third-party-notices.mjs` and verify the list with `node remote-desktop/scripts/third-party-notices.mjs --check`.

@@ -240,6 +240,18 @@ impl StreamBusHandle {
         data: Bytes,
         credit_wait_timeout: Duration,
     ) -> Result<(), StreamSendError> {
+        self.send_frame_while(stream_id, data, credit_wait_timeout, || true)
+            .await
+    }
+
+    /// Validate after waiting for capacity. A cancelled partial write ends this byte stream.
+    pub async fn send_frame_while(
+        &self,
+        stream_id: u32,
+        data: Bytes,
+        credit_wait_timeout: Duration,
+        mut current: impl FnMut() -> bool,
+    ) -> Result<(), StreamSendError> {
         if data.is_empty() {
             return Ok(());
         }
@@ -294,14 +306,27 @@ impl StreamBusHandle {
         while offset < initial_reserved {
             let chunk_len = (initial_reserved - offset).min(MAX_BUS_FRAME_PAYLOAD_BYTES);
             let slice = data.slice(offset..offset + chunk_len);
-            self.tx
-                .send(BusFrame {
-                    frame_type: BusFrameType::Data,
-                    stream_id,
-                    payload: slice,
-                })
+            let slot = self
+                .tx
+                .reserve()
                 .await
                 .map_err(|_| StreamSendError::TransportClosed)?;
+            if !current() {
+                if offset != 0 {
+                    return Err(StreamSendError::StreamClosed);
+                }
+                let mut map = self.streams.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(state) = map.get_mut(&stream_id) {
+                    state.send_credit = state.send_credit.saturating_add(initial_reserved as u32);
+                    state.credit_notify.notify_waiters();
+                }
+                return Err(StreamSendError::CreditTimeout);
+            }
+            slot.send(BusFrame {
+                frame_type: BusFrameType::Data,
+                stream_id,
+                payload: slice,
+            });
             offset += chunk_len;
         }
 
@@ -341,14 +366,19 @@ impl StreamBusHandle {
             };
 
             let slice = data.slice(offset..offset + chunk_len);
-            self.tx
-                .send(BusFrame {
-                    frame_type: BusFrameType::Data,
-                    stream_id,
-                    payload: slice,
-                })
+            let slot = self
+                .tx
+                .reserve()
                 .await
                 .map_err(|_| StreamSendError::TransportClosed)?;
+            if !current() {
+                return Err(StreamSendError::StreamClosed);
+            }
+            slot.send(BusFrame {
+                frame_type: BusFrameType::Data,
+                stream_id,
+                payload: slice,
+            });
             offset += chunk_len;
         }
 
@@ -700,6 +730,64 @@ mod tests {
     use super::*;
     use crate::bus_frame::{encode_bus_frame, encode_open_payload, BusFrameDecoder};
     use std::collections::BTreeMap;
+
+    #[tokio::test]
+    async fn retired_frame_returns_credit_before_the_first_write() {
+        let (io, _peer) = tokio::io::duplex(1024);
+        let bus = StreamBusClient::from_async_stream(io).handle;
+        bus.accept_stream(4, 32, 32).await.unwrap();
+        let result = bus
+            .send_frame_while(
+                4,
+                Bytes::from_static(b"picture"),
+                Duration::from_secs(1),
+                || false,
+            )
+            .await;
+        assert_eq!(result, Err(StreamSendError::CreditTimeout));
+        assert_eq!(bus.available_send_credit(4), Some(32));
+    }
+
+    #[tokio::test]
+    async fn audio_packets_keep_flowing_across_video_retirement_and_resume() {
+        let (io, mut peer) = tokio::io::duplex(1024);
+        let bus = StreamBusClient::from_async_stream(io).handle;
+        let (video, audio) = (4, 6);
+        for stream in [video, audio] {
+            bus.accept_stream(stream, 32, 32).await.unwrap();
+        }
+        let timeout = Duration::from_millis(20);
+        for current in [true, false, false, true] {
+            let result = bus
+                .send_frame_while(video, Bytes::from_static(b"picture"), timeout, || current)
+                .await;
+            if current {
+                result.unwrap();
+            } else {
+                assert_eq!(result, Err(StreamSendError::CreditTimeout));
+            }
+            bus.send_frame_bytes(audio, Bytes::from_static(b"opus"), timeout)
+                .await
+                .unwrap();
+        }
+        assert_eq!(bus.available_send_credit(audio), Some(16));
+        assert_eq!(bus.available_send_credit(video), Some(18));
+
+        drop(bus);
+        let mut wire = Vec::new();
+        tokio::time::timeout(Duration::from_secs(3), peer.read_to_end(&mut wire))
+            .await
+            .unwrap()
+            .unwrap();
+        let streams: Vec<_> = BusFrameDecoder::new()
+            .push(&wire)
+            .unwrap()
+            .into_iter()
+            .filter(|frame| frame.frame_type == BusFrameType::Data)
+            .map(|frame| frame.stream_id)
+            .collect();
+        assert_eq!(streams, [video, audio, audio, audio, video, audio]);
+    }
 
     #[tokio::test]
     async fn enforces_credit_window_and_splits_payloads_over_256kib() {

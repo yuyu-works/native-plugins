@@ -4,11 +4,13 @@
 
 const SWIFT_SOURCES: &[&str] = &[
     "native/macos/KettuRDBridge.swift",
+    "native/macos/SystemAudio.swift",
     "native/macos/CoverLock.swift",
     "native/macos/CoverInput.swift",
     "native/macos/CoverFilters.swift",
     "native/macos/CoverPanel.swift",
     "native/macos/ScreenCover.swift",
+    "native/macos/CaptureState.swift",
 ];
 
 fn main() {
@@ -24,6 +26,18 @@ fn main() {
         && std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc")
     {
         build_windows_resources();
+        println!("cargo:rerun-if-changed=native/windows/system_audio.cpp");
+        println!("cargo:rerun-if-changed=native/windows/audio_routing_test.h");
+        let mut audio = cc::Build::new();
+        if std::env::var("PROFILE").as_deref() != Ok("release") {
+            audio.define("RD_AUDIO_TESTS", None);
+        }
+        audio.cpp(true)
+            .flag("/std:c++17")
+            .file("native/windows/system_audio.cpp")
+            .compile("system_audio");
+        println!("cargo:rustc-link-lib=Mmdevapi");
+        println!("cargo:rustc-link-lib=Ole32");
     }
 }
 
@@ -174,6 +188,8 @@ fn build_macos_swift_bridge() {
         "CoreFoundation",
         "CoreGraphics",
         "CoreMedia",
+        "CoreAudio",
+        "AudioToolbox",
         "CoreVideo",
         "ImageIO",
         "IOKit",

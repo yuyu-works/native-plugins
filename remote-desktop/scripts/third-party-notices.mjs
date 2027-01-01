@@ -73,6 +73,9 @@ function write(cache) {
   mkdirSync(cache, { recursive: true })
   const crates = lockedCrates()
   const h264 = openh264(cache, crates)
+  const opus = crates.find((crate) => crate.name === 'opusic-sys')
+  if (!opus) throw new Error('Cargo.lock has no opusic-sys')
+  const copying = readFileSync(join(unpacked(cache, opus), 'opus', 'COPYING'), 'utf8').trim()
   const texts = new Map() // a license text -> the crates whose files hold it
   const lines = []
   for (const crate of crates) {
@@ -108,6 +111,14 @@ function write(cache) {
     '',
     '```text',
     h264.text,
+    '```',
+    '',
+    '## Opus',
+    '',
+    `Opus from https://opus-codec.org, statically linked via opusic-sys ${opus.version}.`,
+    '',
+    '```text',
+    copying,
     '```',
     '',
     '## Rust crates',

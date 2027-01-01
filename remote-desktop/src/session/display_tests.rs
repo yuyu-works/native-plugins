@@ -239,6 +239,7 @@ impl ViewerQueues {
             self.commands.take().unwrap(),
             ack_rx,
             self.written.subscribe(),
+            None,
             self.tx.clone(),
             CursorSender::new(self.tx.clone(), false),
             viewer.input_tx.clone(),
@@ -981,4 +982,28 @@ async fn a_stalled_writer_replays_the_static_target_after_the_notice() {
         .await;
     drain_worker(&manager.running["v"]).await;
     assert_eq!(desk.inputs.lock().unwrap()[0].0, desk.list_displays()[1].id);
+}
+
+#[tokio::test]
+async fn sleep_cancels_a_click_already_in_the_input_queue() {
+    let mut q = ViewerQueues::new().await;
+    q.watching_first();
+    let state = q.manager.running["v"].input_state.clone();
+    let interrupted = Arc::new(tokio::sync::Semaphore::new(0));
+    q.desk.capture_status.store(256, Ordering::SeqCst);
+    state.lock().unwrap().capture = Some((256, interrupted.clone()));
+    q.send(click(MouseButtonAction::Click)).await;
+    interrupted.close();
+    q.desk.capture_status.store(516, Ordering::SeqCst);
+    q.start_inputs();
+    q.drain_inputs().await;
+    assert!(q.desk.inputs.lock().unwrap().is_empty());
+    q.desk.capture_status.store(768, Ordering::SeqCst);
+    q.send(click(MouseButtonAction::Click)).await;
+    q.drain_inputs().await;
+    assert!(q.desk.inputs.lock().unwrap().is_empty());
+    state.lock().unwrap().capture = Some((768, Arc::new(tokio::sync::Semaphore::new(0))));
+    q.send(click(MouseButtonAction::Click)).await;
+    q.drain_inputs().await;
+    assert_eq!(q.desk.inputs.lock().unwrap().len(), 1);
 }

@@ -40,6 +40,7 @@ private func runOnMainIfActive<T>(_ body: () -> T) -> T {
 @_cdecl("kettu_rd_macos_init_main_thread")
 public func kettu_rd_macos_init_main_thread() {
     _ = NSApplication.shared.setActivationPolicy(.accessory)
+    CaptureMonitor.shared.install()
     let state = MainRunLoopState.shared
     state.lock.lock()
     state.active = true
@@ -268,7 +269,7 @@ public func kettu_rd_macos_list_displays() -> UnsafeMutablePointer<CChar>? {
 /// C callback delivered on every completed video frame or stream error.
 /// `retained_pixel_buffer`: owned `CVPixelBufferRef` (`CFRelease` via `kettu_rd_macos_pixel_buffer_release`).
 /// `dirty_state`: `-1` = unknown (fallback hash), `0` = unchanged, `1` = dirty rects present.
-/// `status`: `0` = ok, `1` = permission lost / stream stopped.
+/// `status`: `0` = ok, `1` = capture interrupted.
 public typealias CaptureFrameCallback = @convention(c) (
     UnsafeMutableRawPointer?, // user_data
     UnsafeMutableRawPointer?, // retained_pixel_buffer
@@ -277,7 +278,7 @@ public typealias CaptureFrameCallback = @convention(c) (
     UInt64,                   // timestamp_us
     Int32,                    // dirty_state (-1 = unknown, 0 = unchanged, 1 = dirty)
     Bool,                     // cursor_included
-    Int32                     // status (0 = ok, 1 = permission_lost/stopped)
+    Int32                     // status
 ) -> Void
 
 /// How many pictures can be out at once. Capture stops while all of them are held.
@@ -291,6 +292,9 @@ private final class SCCaptureSession: NSObject, SCStreamOutput, SCStreamDelegate
     private var callbackInvalidated = false
     private let lock = NSLock()
     private var stream: SCStream?
+    private weak var startingStream: SCStream?
+    private var startedAt: UInt64 = 0
+    private let expectedState: UInt64
     private var stopped = false
     private var startAttemptId: UInt64 = 0
     /// One session captures one display. Another display gets a session of its own.
@@ -308,9 +312,11 @@ private final class SCCaptureSession: NSObject, SCStreamOutput, SCStreamDelegate
         fps: Int,
         showsCursor: Bool,
         callback: CaptureFrameCallback,
-        userData: UnsafeMutableRawPointer?
+        userData: UnsafeMutableRawPointer?,
+        expectedState: UInt64
     ) {
         self.targetDisplayId = displayId
+        self.expectedState = expectedState
         self.targetWidth = max(width & ~1, 16)
         self.targetHeight = max(height & ~1, 16)
         self.targetFps = max(fps, 1)
@@ -325,7 +331,8 @@ private final class SCCaptureSession: NSObject, SCStreamOutput, SCStreamDelegate
     }
 
     func start() -> Bool {
-        guard CGPreflightScreenCaptureAccess() else {
+        guard expectedState & 0xff <= 1, CGPreflightScreenCaptureAccess(),
+              CaptureMonitor.shared.verify(targetDisplayId) == expectedState else {
             return false
         }
         lock.lock()
@@ -387,6 +394,18 @@ private final class SCCaptureSession: NSObject, SCStreamOutput, SCStreamDelegate
                 return
             }
 
+            // The first complete sample can precede startCapture's completion.
+            self.lock.lock()
+            guard !self.stopped, self.startAttemptId == attempt,
+                  CaptureMonitor.shared.word(self.targetDisplayId, checkFlag: true) == self.expectedState else {
+                self.lock.unlock()
+                CoverFilters.shared.remove(scStream)
+                sem.signal()
+                return
+            }
+            self.startingStream = scStream
+            self.startedAt = mach_absolute_time()
+            self.lock.unlock()
             scStream.startCapture { [weak self] startErr in
                 if let startErr {
                     CoverFilters.shared.remove(scStream)
@@ -394,8 +413,10 @@ private final class SCCaptureSession: NSObject, SCStreamOutput, SCStreamDelegate
                 } else if let self {
                     var shouldStopOrphan = false
                     self.lock.lock()
-                    if !self.stopped && self.startAttemptId == attempt {
+                    if !self.stopped && self.startAttemptId == attempt &&
+                        CaptureMonitor.shared.word(self.targetDisplayId) == self.expectedState {
                         self.stream = scStream
+                        self.startingStream = nil
                         resultLock.lock()
                         startedOk = true
                         resultLock.unlock()
@@ -407,6 +428,9 @@ private final class SCCaptureSession: NSObject, SCStreamOutput, SCStreamDelegate
                         CoverFilters.shared.remove(scStream)
                         scStream.stopCapture { _ in }
                     }
+                } else {
+                    CoverFilters.shared.remove(scStream)
+                    scStream.stopCapture { _ in }
                 }
                 sem.signal()
             }
@@ -422,6 +446,7 @@ private final class SCCaptureSession: NSObject, SCStreamOutput, SCStreamDelegate
             lock.lock()
             if startAttemptId == attempt {
                 startAttemptId &+= 1
+                startingStream = nil
             }
             let orphan = (waitResult == .timedOut) ? stream : nil
             if orphan != nil {
@@ -481,6 +506,7 @@ private final class SCCaptureSession: NSObject, SCStreamOutput, SCStreamDelegate
         startAttemptId &+= 1
         let current = stream
         stream = nil
+        startingStream = nil
         lock.unlock()
 
         if let current {
@@ -518,45 +544,48 @@ private final class SCCaptureSession: NSObject, SCStreamOutput, SCStreamDelegate
         guard type == .screen, CMSampleBufferIsValid(sampleBuffer) else { return }
 
         lock.lock()
-        let isStopped = stopped
+        let current = !stopped && (self.stream === stream || startingStream === stream)
+        let start = startedAt
         let cursorIncluded = showsCursor
         let wasFirstEmitted = emittedFirstFrame
         lock.unlock()
-        if isStopped { return }
+        guard current else { return }
+        guard CaptureMonitor.shared.word(targetDisplayId, checkFlag: true) == expectedState else {
+            interrupt(stream)
+            return
+        }
 
         var dirtyState: Int32 = -1
-        if let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
-           let first = attachments.first
-        {
-            if let statusRaw = first[.status] as? Int,
-               let frameStatus = SCFrameStatus(rawValue: statusRaw),
-               frameStatus != .complete
-            {
+        guard let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
+              let first = attachments.first else { return }
+        if let raw = first[.status] as? Int, let status = SCFrameStatus(rawValue: raw),
+           status == .stopped || status == .suspended {
+            interrupt(stream)
+            return
+        }
+        guard CaptureState.accepts(first, after: start) else { return }
+
+        if wasFirstEmitted, let rawDirty = first[.dirtyRects] as? [Any] {
+            guard rawDirty.contains(where: { item in
+                guard let dict = item as? NSDictionary,
+                      let rect = CGRect(dictionaryRepresentation: dict as CFDictionary) else { return false }
+                return !rect.isEmpty && rect.size.width > 0 && rect.size.height > 0
+            }) else {
                 return
             }
-
-            // Leverage `SCStreamFrameInfo.dirtyRects` so static/unchanged frames bypass CPU pixel
-            // hashing and full-frame copies completely.
-            if wasFirstEmitted, let rawDirty = first[.dirtyRects] as? [Any] {
-                var anyNonEmpty = false
-                for item in rawDirty {
-                    if let dict = item as? NSDictionary,
-                       let rect = CGRect(dictionaryRepresentation: dict as CFDictionary),
-                       !rect.isEmpty && rect.size.width > 0 && rect.size.height > 0
-                    {
-                        anyNonEmpty = true
-                        break
-                    }
-                }
-                dirtyState = anyNonEmpty ? 1 : 0
-                if dirtyState == 0 {
-                    return
-                }
-            }
+            dirtyState = 1
         }
 
         guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+        let width = UInt32(CVPixelBufferGetWidth(pixelBuffer))
+        let height = UInt32(CVPixelBufferGetHeight(pixelBuffer))
+        guard width > 0, height > 0 else { return }
 
+        if (!wasFirstEmitted || expectedState & 0xff == 1),
+           CaptureMonitor.shared.verify(targetDisplayId) != expectedState {
+            interrupt(stream)
+            return
+        }
         if !wasFirstEmitted {
             lock.lock()
             emittedFirstFrame = true
@@ -564,8 +593,6 @@ private final class SCCaptureSession: NSObject, SCStreamOutput, SCStreamDelegate
             dirtyState = 1
         }
 
-        let width = UInt32(CVPixelBufferGetWidth(pixelBuffer))
-        let height = UInt32(CVPixelBufferGetHeight(pixelBuffer))
         let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
         let tsUs: UInt64
         if CMTIME_IS_VALID(pts) && pts.timescale > 0 {
@@ -580,16 +607,31 @@ private final class SCCaptureSession: NSObject, SCStreamOutput, SCStreamDelegate
         // once confirmed active so cancelled frames never leak.
         callbackLock.lock()
         defer { callbackLock.unlock() }
-        guard !callbackInvalidated, let ud = userData else { return }
+        guard !callbackInvalidated, let ud = userData,
+              CaptureMonitor.shared.word(targetDisplayId) == expectedState else { return }
         let retainedPtr = Unmanaged.passRetained(pixelBuffer).toOpaque()
         callback(ud, retainedPtr, width, height, tsUs, dirtyState, cursorIncluded, 0)
     }
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {
+        interrupt(stream)
         CoverFilters.shared.remove(stream)
+        let failure = error as NSError
+        fputs("[yuyu-remote-desktop] SCStream stopped on \(targetDisplayId): \(failure.domain) \(failure.code)\n", stderr)
+    }
+
+    private func interrupt(_ stream: SCStream) {
+        lock.lock()
+        guard !stopped, self.stream === stream || startingStream === stream else {
+            lock.unlock()
+            return
+        }
+        stopped = true
+        lock.unlock()
         callbackLock.lock()
         defer { callbackLock.unlock() }
         guard !callbackInvalidated, let ud = userData else { return }
+        callbackInvalidated = true
         callback(ud, nil, 0, 0, monotonicMicros(), -1, true, 1)
     }
 }
@@ -606,7 +648,8 @@ public func kettu_rd_macos_capture_create(
     _ fps: UInt32,
     _ showsCursor: Bool,
     _ callback: CaptureFrameCallback,
-    _ userData: UnsafeMutableRawPointer?
+    _ userData: UnsafeMutableRawPointer?,
+    _ expectedState: UInt64
 ) -> UnsafeMutableRawPointer? {
     let session = SCCaptureSession(
         displayId: displayId,
@@ -615,7 +658,8 @@ public func kettu_rd_macos_capture_create(
         fps: Int(fps),
         showsCursor: showsCursor,
         callback: callback,
-        userData: userData
+        userData: userData,
+        expectedState: expectedState
     )
     guard session.start() else {
         session.stop()

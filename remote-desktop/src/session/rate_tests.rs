@@ -31,6 +31,7 @@ fn pipeline_with_backend(
         cursor_images: false,
     };
     let pipeline = ViewerPipeline {
+        capture: Default::default(),
         display_stage: DisplayStage::AwaitingPicture,
         bus: StreamBusClient::from_async_stream(client).handle,
         video_stream_id: 4,
@@ -296,6 +297,88 @@ async fn app_pacing_waits_for_the_previous_encoded_size_and_respects_new_fps() {
     p.encoder_worker.mark_output_received();
     p.flush_pending_frame_at(p.next_due);
     assert!(queue.try_recv().is_ok());
+}
+
+#[tokio::test]
+async fn static_quality_change_replays_only_an_unchanged_capture_target() {
+    let desk = Desk::new(Duration::ZERO);
+    desk.capture_status.store(256, Ordering::SeqCst);
+    let (mut p, mut queue, _) = pipeline_with_backend(desk);
+    let id = p.displays[0].id;
+    (p.displays[0].width, p.displays[0].height) = (2560, 1600);
+    (p.target_w, p.target_h) = (2304, 1440);
+    p.apply_capture_target(id);
+    assert!(matches!(p.feed.next().await, FeedEvent::Paused(_)));
+    let FeedEvent::Frame(still) = p.feed.next().await else {
+        panic!("expected an initial picture")
+    };
+    p.last_frame = Some(still.clone());
+    p.abr.on_media_frame_sent(1, 1024, true, true, Instant::now());
+
+    // Auto and Crisp both capture at 1440p60. Only the encoder needs a new picture.
+    p.set_quality(QualityPreset::Crisp).await;
+    let EncoderWorkerCmd::Encode {
+        frame,
+        options,
+        meta,
+        bitrate_bps,
+        ..
+    } = queue.try_recv().unwrap()
+    else {
+        panic!("expected the static picture at Crisp quality")
+    };
+    assert!(Arc::ptr_eq(&frame, &still));
+    assert!(options.force_keyframe && meta.emit_config);
+    assert_eq!(bitrate_bps, 8_000_000);
+    assert_eq!((meta.width, meta.height), (2304, 1440));
+    p.encoder_worker.mark_output_received();
+    p.abr.on_media_frame_sent(2, 1024, true, true, Instant::now());
+    p.static_refine_deadline = Some(Instant::now());
+
+    // Native keeps 60 fps but needs a fresh 1600p capture.
+    let configure = async {
+        let command = tokio::time::timeout(Duration::from_secs(1), queue.recv()).await;
+        let Ok(Some(EncoderWorkerCmd::Configure {
+            width,
+            height,
+            reply: Some(reply),
+            ..
+        })) = command
+        else {
+            panic!("expected a resize")
+        };
+        assert_eq!((width, height), (2560, 1600));
+        reply.send((VideoCodec::H264, true)).unwrap();
+    };
+    tokio::join!(p.set_quality(QualityPreset::Native), configure);
+    assert!(p.static_refine_deadline.is_none());
+    assert!(queue.try_recv().is_err());
+
+    let fresh = CapturedFrame::from_bgra(
+        id,
+        vec![0; 2560 * 1600 * 4],
+        2560,
+        1600,
+        2560 * 4,
+        still.timestamp_us + 1,
+        false,
+        Some(false),
+    );
+    p.on_captured_frame(fresh.clone(), false);
+    p.flush_pending_frame_at(p.next_due);
+    let EncoderWorkerCmd::Encode {
+        frame,
+        options,
+        meta,
+        ..
+    } = queue.try_recv().unwrap()
+    else {
+        panic!("expected the native picture")
+    };
+    assert!(Arc::ptr_eq(&frame, &fresh));
+    assert!(options.force_keyframe && meta.emit_config);
+    assert_eq!((meta.width, meta.height), (2560, 1600));
+    assert!(queue.try_recv().is_err());
 }
 
 #[tokio::test]
@@ -653,4 +736,60 @@ async fn a_static_first_sample_can_start_video_even_without_dirty_rects() {
         panic!("missing first frame");
     };
     assert!(options.force_keyframe && meta.emit_config);
+}
+
+#[tokio::test]
+async fn capture_pause_retires_encoding_replay_and_credit_on_the_same_display() {
+    let (mut p, mut queue, _) = pipeline();
+    p.on_captured_frame(picture(1), false);
+    let EncoderWorkerCmd::Encode { meta, .. } = queue.try_recv().unwrap() else {
+        panic!("expected an encode");
+    };
+    let seq = p.abr.alloc_seq();
+    let now = Instant::now();
+    p.abr.on_media_frame_sent(seq, 1000, true, true, now);
+    p.pending_frame = Some(picture(2));
+    p.last_sent_avcc = Some(vec![1, 2]);
+    p.tail_timer_deadline = Some(now);
+    p.static_refine_deadline = Some(now);
+    p.display_stage = DisplayStage::Streaming;
+    p.invalidate_picture();
+    assert!(p.pending_frame.is_none() && p.last_frame.is_none());
+    assert!(p.last_sent_avcc.is_none() && p.static_refine_deadline.is_none());
+    assert!(p.tail_timer_deadline.is_none());
+    assert_eq!(p.abr.in_flight_count(), 0);
+    assert!(p.abr.alloc_seq() > seq);
+    p.request_keyframe();
+    p.trigger_static_refinement_at(now + Duration::from_secs(5));
+    let input = Mutex::new(InputRoutingState::new(
+        SessionMode::Control,
+        p.displays.clone(),
+        0,
+        false,
+    ));
+    let late = AsyncEncodedOutput {
+        meta,
+        encoded_at: Instant::now(),
+        frame: Some(EncodedFrame {
+            avcc_config: Some(vec![1, 2]),
+            payload: vec![3],
+            is_keyframe: true,
+            hardware_encoded: true,
+        }),
+    };
+    assert!(p.handle_encoded_output(late, &input).await);
+    assert!(queue.try_recv().is_err());
+    assert!(input.lock().unwrap().route().is_none());
+    p.on_captured_frame(picture(3), false);
+    let EncoderWorkerCmd::Encode {
+        frame,
+        options,
+        meta,
+        ..
+    } = queue.try_recv().unwrap()
+    else {
+        panic!("expected a new encode");
+    };
+    assert!(options.force_keyframe && meta.emit_config);
+    assert_eq!(frame.timestamp_us, 3);
 }

@@ -34,14 +34,29 @@ pub const PLUGIN_CAPABILITIES: &[&str] = &[
     "input.zoom",
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     "screen.cover",
+    // The host can open one shared rd/audio stream for system sound.
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    "audio.capture",
+    // Native Mac capture sends capture.paused and capture.resumed on rd/control.
+    #[cfg(target_os = "macos")]
+    "capture.pause",
 ];
 
-/// The running OS may predate the APIs used by this binary.
-pub fn ready_capabilities(cover_supported: bool) -> Vec<String> {
+/// Advertise only the features supported by the running OS and capture source.
+pub fn ready_capabilities(
+    cover_supported: bool,
+    audio_supported: bool,
+    capture_pause: bool,
+) -> Vec<String> {
     PLUGIN_CAPABILITIES
         .iter()
         .copied()
-        .filter(|&name| cover_supported || name != "screen.cover")
+        .filter(|&name| match name {
+            "screen.cover" => cover_supported,
+            "audio.capture" => audio_supported,
+            "capture.pause" => capture_pause,
+            _ => true,
+        })
         .map(String::from)
         .collect()
 }
@@ -237,14 +252,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ready_omits_only_cover_when_unavailable() {
-        assert_eq!(ready_capabilities(true), PLUGIN_CAPABILITIES);
-        let without: Vec<_> = PLUGIN_CAPABILITIES
-            .iter()
-            .copied()
-            .filter(|&cap| cap != "screen.cover")
-            .collect();
-        assert_eq!(ready_capabilities(false), without);
+    fn ready_gates_cover_audio_and_capture_pause_independently() {
+        let desktop = cfg!(any(target_os = "macos", target_os = "windows"));
+        let mac = cfg!(target_os = "macos");
+        for cover in [false, true] {
+            for audio in [false, true] {
+                for pause in [false, true] {
+                    let caps = ready_capabilities(cover, audio, pause);
+                    let has = |name: &str| caps.iter().any(|cap| cap == name);
+                    assert_eq!(has("screen.cover"), desktop && cover);
+                    assert_eq!(has("audio.capture"), desktop && audio);
+                    assert_eq!(has("capture.pause"), mac && pause);
+                    assert!(has("video.rate"));
+                }
+            }
+        }
+        assert_eq!(ready_capabilities(true, true, true), PLUGIN_CAPABILITIES);
     }
 
     #[test]
@@ -384,6 +407,10 @@ mod tests {
         }
         if cfg!(any(target_os = "macos", target_os = "windows")) {
             expected.push("screen.cover");
+            expected.push("audio.capture");
+        }
+        if cfg!(target_os = "macos") {
+            expected.push("capture.pause");
         }
         assert_eq!(v["capabilities"], serde_json::json!(expected));
         assert_eq!(v["hardwareEncoder"], true);
