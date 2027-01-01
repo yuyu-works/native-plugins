@@ -2,14 +2,16 @@
 //!
 //! A capture belongs to one display for as long as it lives. Another display gets a capture of its
 //! own, and nothing the earlier one still delivers can reach the viewer. Capture starts on a thread
-//! of its own, because the OS can take seconds over it. A display that gives no picture, as one that
-//! is still waking up may, has its capture set up again until it gives one.
+//! of its own, because the OS can take seconds over it. Backends with a console and power monitor
+//! also check the source before starting a capture and throughout recovery.
 
 use crate::cursor::CursorState;
 use crate::platform::{CaptureEvent, CaptureStream, CapturedFrame, PlatformBackend};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, Semaphore};
+
+mod checked;
 
 /// How long a display may take to give its first picture.
 const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(1);
@@ -30,6 +32,8 @@ pub struct CaptureTarget {
 
 #[derive(Debug)]
 pub enum FeedEvent {
+    /// Revoke the current picture and input before accepting a fresh capture.
+    Paused(&'static str),
     /// A picture of the display that was asked for last.
     Frame(Arc<CapturedFrame>),
     CursorState(CursorState),
@@ -93,28 +97,72 @@ pub struct CaptureFeed {
     events: Option<mpsc::Receiver<CaptureEvent>>,
     setup: Option<Setup>,
     wait: Option<Wait>,
+    checked: Option<checked::Checked>,
 }
 
 impl CaptureFeed {
     pub fn new(backend: Arc<dyn PlatformBackend>, target: CaptureTarget) -> Self {
+        let checked = backend
+            .capture_state(target.display_id)
+            .map(|state| checked::Checked::new(backend.clone(), target, state));
         let mut feed = Self {
             backend,
             target,
             stream: None,
             events: None,
             setup: None,
-            wait: Some(Wait::new(Instant::now())),
+            wait: None,
+            checked,
         };
-        feed.set_up();
+        if feed.checked.is_none() {
+            feed.wait = Some(Wait::new(Instant::now()));
+            feed.set_up();
+        }
         feed
     }
 
-    pub fn target_fps(&self) -> u32 {
-        self.target.fps
+    pub fn state(&self) -> Option<u64> {
+        self.checked.as_ref().map(|capture| capture.state)
+    }
+
+    pub fn interrupted(&self) -> Arc<Semaphore> {
+        self.checked
+            .as_ref()
+            .map(|capture| capture.interrupted.clone())
+            .unwrap_or_else(|| Arc::new(Semaphore::new(0)))
+    }
+
+    pub fn is_current(&self) -> bool {
+        self.checked
+            .as_ref()
+            .is_none_or(checked::Checked::is_current)
+    }
+
+    pub fn picture_index(&self, polled: u8) -> u8 {
+        self.checked.as_ref().and_then(|c| c.index).unwrap_or(polled)
+    }
+
+    pub fn renumber(&mut self, index: u8) {
+        if let Some(capture) = &mut self.checked {
+            capture.renumber(index);
+        }
+    }
+
+    pub fn retry(&mut self) {
+        if let Some(capture) = &mut self.checked {
+            capture.retry();
+        }
+    }
+
+    pub fn target(&self) -> CaptureTarget {
+        self.target
     }
 
     /// The current target emitted Waiting and has not produced a picture or reported Lost.
     pub fn first_frame_overdue(&self) -> bool {
+        if let Some(capture) = &self.checked {
+            return capture.overdue;
+        }
         self.wait
             .as_ref()
             .is_some_and(|wait| wait.tell_at.is_none() && !wait.lost_told)
@@ -124,7 +172,9 @@ impl CaptureFeed {
     pub fn set_target(&mut self, target: CaptureTarget) -> bool {
         let switched = target.display_id != self.target.display_id;
         self.target = target;
-        if switched {
+        if let Some(capture) = &mut self.checked {
+            capture.set_target(target);
+        } else if switched {
             self.wait = Some(Wait::new(Instant::now()));
             self.events = None;
             // One that is under way is for an earlier display, and is replaced when it is done.
@@ -139,6 +189,9 @@ impl CaptureFeed {
 
     /// The next event. Losing the returned future loses nothing.
     pub async fn next(&mut self) -> FeedEvent {
+        if let Some(capture) = &mut self.checked {
+            return capture.next().await;
+        }
         loop {
             let deadline = self
                 .wait
@@ -316,12 +369,9 @@ impl CaptureFeed {
 }
 
 fn reconfigure(stream: &mut dyn CaptureStream, target: CaptureTarget) {
-    if let Err(err) = stream.reconfigure(
-        target.width,
-        target.height,
-        target.fps,
-        target.local_cursor,
-    ) {
+    if let Err(err) =
+        stream.reconfigure(target.width, target.height, target.fps, target.local_cursor)
+    {
         eprintln!("[yuyu-remote-desktop] capture reconfigure failed: {err}");
     }
 }

@@ -3,8 +3,9 @@
 //! Talks to Yuyu Code's main host process over:
 //! 1. Line-delimited stdio JSON (`kettu.handshake`, `rd.ready`, `rd.error`, `rd.state`, `rd.probe`,
 //!    `rd.requestPermission`, `rd.cover`, `rd.localInput`, `rd.disconnectAll`, `quit`)
-//! 2. Local `0600` Stream Bus binary socket (`KS` v1) carrying `rd/control` and `rd/video` channels.
+//! 2. Local `0600` Stream Bus socket (`KS` v1) carrying `rd/control`, `rd/video` and optional `rd/audio`.
 
+mod audio;
 mod capture_feed;
 #[cfg(test)]
 mod cover_tests;
@@ -292,10 +293,16 @@ async fn run_host(
 
                         last_permissions = backend.probe_permissions();
                         last_displays = backend.list_displays();
+                        let capture_pause =
+                            backend.platform_name() == "darwin" && !should_use_synthetic_source();
                         let ready = PluginStdioMessage::RdReady {
                             version: PLUGIN_VERSION.to_string(),
                             protocol_version,
-                            capabilities: rd_protocol::stdio::ready_capabilities(cover_supported),
+                            capabilities: rd_protocol::stdio::ready_capabilities(
+                                cover_supported,
+                                audio::available(),
+                                capture_pause,
+                            ),
                             platform: backend.platform_name().to_string(),
                             hardware_encoder: backend.hardware_encoder_available(),
                             permissions: last_permissions,

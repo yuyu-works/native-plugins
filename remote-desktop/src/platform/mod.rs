@@ -101,6 +101,7 @@ impl CapturedFrame {
 pub enum CaptureEvent {
     Frame(Arc<CapturedFrame>),
     CursorState(CursorState),
+    #[allow(dead_code)]
     PermissionLost(String),
     /// The desktop cannot be captured for now. Repeats about once a second until it can.
     #[allow(dead_code)]
@@ -168,6 +169,27 @@ pub trait PlatformBackend: Send + Sync {
     #[cfg(any(target_os = "macos", all(test, not(target_os = "windows"))))]
     fn lock_confirmed(&self) -> bool {
         false
+    }
+
+    /// A process-local source snapshot for backends that can validate capture transitions.
+    fn capture_state(&self, _display_id: u32) -> Option<u64> {
+        None
+    }
+
+    fn start_checked_capture(
+        &self,
+        target: crate::capture_feed::CaptureTarget,
+        _state: u64,
+        _interrupted: Arc<tokio::sync::Semaphore>,
+    ) -> Result<(Box<dyn CaptureStream>, mpsc::Receiver<CaptureEvent>), String> {
+        self.start_capture(
+            target.display_id,
+            target.width,
+            target.height,
+            target.fps,
+            target.local_cursor,
+            target.cursor_images,
+        )
     }
 
     /// Captures `display_id` and no other display: an error when the OS does not offer it for now.

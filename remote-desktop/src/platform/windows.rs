@@ -16,6 +16,9 @@ mod cover;
 #[cfg(test)]
 #[path = "windows_cover_live.rs"]
 mod live;
+#[cfg(test)]
+#[path = "windows_clicks_live.rs"]
+mod live_clicks;
 
 use crate::cursor::{CursorImage, CursorState};
 use crate::encoder::{

@@ -24,3 +24,7 @@ test('remote-desktop binary prints its third-party notices', (t) => {
   const printed = execFileSync(path.resolve(bin), ['--licenses'], { encoding: 'utf8' })
   assert.equal(printed, readFileSync(NOTICES, 'utf8'))
 })
+
+test('remote-desktop carries the bundled Opus license', () => {
+  assert.match(readFileSync(NOTICES, 'utf8'), /## Opus\r?\n[\s\S]*Xiph/)
+})

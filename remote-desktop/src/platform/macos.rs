@@ -7,6 +7,11 @@
 
 #![cfg(target_os = "macos")]
 
+#[cfg(test)]
+#[path = "macos_clicks_live.rs"]
+mod live_clicks;
+
+use crate::capture_feed::CaptureTarget;
 use crate::cursor::{CursorImage, CursorState};
 use crate::encoder::{
     resize_bgra_if_needed, AsyncEncodedOutput, EncodeOptions, EncodeSubmitResult, EncodedFrame,
@@ -85,6 +90,7 @@ extern "C" {
     fn kettu_rd_macos_request_accessibility() -> bool;
     fn kettu_rd_macos_list_displays() -> *mut c_char;
 
+    fn kettu_rd_macos_capture_state(display_id: u32) -> u64;
     fn kettu_rd_macos_capture_create(
         display_id: u32,
         width: u32,
@@ -93,6 +99,7 @@ extern "C" {
         shows_cursor: bool,
         callback: CaptureFrameCallback,
         user_data: *mut c_void,
+        expected_state: u64,
     ) -> *mut c_void;
     fn kettu_rd_macos_capture_reconfigure(
         handle: *mut c_void,
@@ -713,6 +720,7 @@ struct MacOsCaptureStream {
 unsafe impl Send for MacOsCaptureStream {}
 
 struct CaptureCallbackCtx {
+    interrupted: Arc<tokio::sync::Semaphore>,
     display_id: u32,
     tx: mpsc::Sender<CaptureEvent>,
 }
@@ -738,9 +746,7 @@ extern "C" fn capture_trampoline(
         if !retained_pixel_buffer.is_null() {
             unsafe { kettu_rd_macos_pixel_buffer_release(retained_pixel_buffer) };
         }
-        let _ = ctx.tx.try_send(CaptureEvent::PermissionLost(
-            "ScreenCaptureKit stream stopped or Screen Recording permission was revoked".into(),
-        ));
+        ctx.interrupted.close();
         return;
     }
     if retained_pixel_buffer.is_null() || width == 0 || height == 0 {
@@ -1044,12 +1050,46 @@ impl PlatformBackend for MacOsBackend {
         local_cursor: bool,
         cursor_images: bool,
     ) -> Result<(Box<dyn CaptureStream>, mpsc::Receiver<CaptureEvent>), String> {
+        let target = CaptureTarget {
+            display_id,
+            width,
+            height,
+            fps,
+            local_cursor,
+            cursor_images,
+        };
+        let state = unsafe { kettu_rd_macos_capture_state(display_id) };
+        self.start_checked_capture(target, state, Arc::new(tokio::sync::Semaphore::new(0)))
+    }
+
+    fn capture_state(&self, display_id: u32) -> Option<u64> {
+        Some(unsafe { kettu_rd_macos_capture_state(display_id) })
+    }
+
+    fn start_checked_capture(
+        &self,
+        target: CaptureTarget,
+        state: u64,
+        interrupted: Arc<tokio::sync::Semaphore>,
+    ) -> Result<(Box<dyn CaptureStream>, mpsc::Receiver<CaptureEvent>), String> {
+        let CaptureTarget {
+            display_id,
+            width,
+            height,
+            fps,
+            local_cursor,
+            cursor_images,
+        } = target;
         if !unsafe { kettu_rd_macos_check_screen_recording() } {
             return Err("Screen Recording permission not granted".into());
         }
         let (tx, rx) = mpsc::channel(4);
         let cursor_tx = tx.clone();
-        let ctx_ptr = Box::into_raw(Box::new(CaptureCallbackCtx { display_id, tx }));
+        let ctx_ptr = Box::into_raw(Box::new(CaptureCallbackCtx {
+            display_id,
+            tx,
+            interrupted,
+        }));
         let shows_cursor = !local_cursor;
         let handle = unsafe {
             kettu_rd_macos_capture_create(
@@ -1060,6 +1100,7 @@ impl PlatformBackend for MacOsBackend {
                 shows_cursor,
                 capture_trampoline,
                 ctx_ptr.cast(),
+                state,
             )
         };
         if handle.is_null() {
@@ -1664,4 +1705,29 @@ mod tests {
         // Brief settle window ensuring no stray async callback accesses freed Rust contexts.
         std::thread::sleep(Duration::from_millis(50));
     }
+}
+
+#[test]
+fn stream_interruption_survives_a_full_picture_queue() {
+    let (tx, mut rx) = mpsc::channel(1);
+    tx.try_send(CaptureEvent::Blocked).unwrap();
+    let interrupted = Arc::new(tokio::sync::Semaphore::new(0));
+    let mut ctx = CaptureCallbackCtx {
+        display_id: 7,
+        tx,
+        interrupted: interrupted.clone(),
+    };
+    capture_trampoline(
+        std::ptr::addr_of_mut!(ctx).cast(),
+        std::ptr::null_mut(),
+        0,
+        0,
+        0,
+        0,
+        false,
+        -1,
+    );
+    assert!(interrupted.is_closed());
+    assert!(matches!(rx.try_recv(), Ok(CaptureEvent::Blocked)));
+    assert!(rx.try_recv().is_err());
 }

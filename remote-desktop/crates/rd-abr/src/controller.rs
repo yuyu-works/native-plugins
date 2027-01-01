@@ -305,6 +305,14 @@ impl AbrController {
         });
     }
 
+    pub fn restart_picture(&mut self) {
+        self.reset_network_samples();
+        if let Some(rate) = &mut self.app_rate {
+            rate.debt = 0;
+        }
+        self.request_keyframe_with_reason(true, IdrReason::Initial);
+    }
+
     fn reset_network_samples(&mut self) {
         self.in_flight.clear();
         self.in_flight_bytes = 0;

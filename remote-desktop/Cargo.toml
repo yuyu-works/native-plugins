@@ -8,7 +8,7 @@ members = [
 resolver = "2"
 
 [workspace.package]
-version = "1.1.6"
+version = "1.1.7"
 edition = "2021"
 license = "AGPL-3.0-only"
 repository = "https://github.com/yuyu-works/native-plugins"
@@ -25,7 +25,11 @@ build = "build.rs"
 name = "yuyu-remote-desktop"
 path = "src/main.rs"
 
+[build-dependencies]
+cc = "1"
+
 [dependencies]
+opusic-sys = { version = "0.7.9", features = ["bundled"] }
 bytes = "1"
 rd-protocol = { path = "crates/rd-protocol" }
 rd-ipc = { path = "crates/rd-ipc" }

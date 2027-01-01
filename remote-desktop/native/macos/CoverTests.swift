@@ -14,6 +14,9 @@ struct CoverTests {
         let focusChild = CommandLine.arguments.contains("--focus-child")
         // The parent reads the first byte of the child's output.
         if !inputChild && !focusParent && !focusOther && !focusChild {
+            checkCaptureState()
+            checkCaptureSamples()
+            if CommandLine.arguments.contains("--capture-state-only") { return }
             checkActiveDisplayList()
             checkCoveredDisplays()
             checkScreenMatch()
@@ -37,6 +40,11 @@ struct CoverTests {
             print("SKIP live desktop checks (requires an opted-in GitHub-hosted Mac)")
             return
         }
+        let display = CGMainDisplayID()
+        guard display != kCGNullDirectDisplay, CGDisplayIsActive(display) != 0 else {
+            print("SKIP live desktop checks including capture monitor (no active display)")
+            return
+        }
         if focusParent || focusOther {
             if focusOther { alarm(10) }
             try! checkFocusWindow(other: focusOther)
@@ -51,6 +59,7 @@ struct CoverTests {
             } else if focusChild {
                 checkFocusChild()
             } else {
+                checkCaptureMonitor(display)
                 try! checkIdleResize()
                 checkWindows()
                 checkInput()
@@ -60,6 +69,127 @@ struct CoverTests {
             kettu_rd_macos_stop_main_loop()
         }
         kettu_rd_macos_run_main_loop()
+    }
+
+    static func checkCaptureMonitor(_ display: CGDirectDisplayID) {
+        let monitor = CaptureMonitor()
+        // Exercise the real observers without posting lock or sleep events to other consumers.
+        let locks = NotificationCenter()
+        let workspace = NotificationCenter()
+        monitor.install(center: locks, workspace: workspace)
+
+        // Like the Rust reader, wait for word() itself to start the probe. verify() would mask a stall.
+        func expectDesktop(_ reason: String) {
+            let deadline = DispatchTime.now() + .seconds(2)
+            var phase: UInt64 = 5
+            repeat {
+                phase = monitor.word(display) & 0xff
+                if phase == 0 { return }
+                Thread.sleep(forTimeInterval: 0.03)
+            } while DispatchTime.now() < deadline
+            preconditionFailure("CaptureMonitor stuck in phase \(phase) after \(reason)")
+        }
+        func cycle(_ center: NotificationCenter, _ pause: Notification.Name,
+                   _ resume: Notification.Name, phase: UInt64) {
+            center.post(name: pause, object: nil)
+            precondition(monitor.word(display) & 0xff == phase, "missed \(pause.rawValue)")
+            center.post(name: resume, object: nil)
+            expectDesktop(resume.rawValue)
+        }
+        expectDesktop("first read")
+        cycle(locks, Notification.Name("com.apple.screenIsLocked"),
+              Notification.Name("com.apple.screenIsUnlocked"), phase: 2)
+        cycle(workspace, NSWorkspace.screensDidSleepNotification, NSWorkspace.screensDidWakeNotification, phase: 4)
+        cycle(workspace, NSWorkspace.willSleepNotification, NSWorkspace.didWakeNotification, phase: 4)
+        cycle(workspace, NSWorkspace.sessionDidResignActiveNotification,
+              NSWorkspace.sessionDidBecomeActiveNotification, phase: 5)
+    }
+
+    static func checkCaptureState() {
+        let left = CGRect(x: -800, y: 0, width: 800, height: 600)
+        let right = CGRect(x: 0, y: 0, width: 1024, height: 768)
+        let screens: CoverLock.Screens = [1: left, 2: right]
+        var state = CaptureState()
+        func observe(_ locked: Bool?, _ windows: [CGRect]?, asleep: Set<UInt32> = [],
+                     active: Bool = true, since revision: UInt64? = nil) {
+            let token = revision ?? state.revision
+            state.observe(locked: locked, active: active, screens: screens, asleep: asleep,
+                          windows: windows, since: token)
+        }
+        func phase(_ display: UInt32 = 1) -> UInt64 { state.word(display) & 0xff }
+        precondition(phase() == 5)
+        observe(nil, [])
+        precondition(phase() == 5)
+        observe(false, [])
+        let desktop = state.word(1)
+        precondition(phase() == 0 && phase(3) == 5)
+        let earlier = state.revision
+        state.notify(.locked(true))
+        observe(false, [], since: earlier)
+        observe(false, [])
+        precondition(phase() == 2)
+        observe(true, [left])
+        precondition(phase() == 2 && phase(2) == 2)
+        observe(true, [left, right.insetBy(dx: 1, dy: 1)])
+        precondition(phase() == 2)
+        observe(true, [left, right])
+        let locked = state.word(1)
+        precondition(phase() == 1 && phase(2) == 1)
+        state.notify(.locked(true))
+        precondition(state.word(1) == locked)
+        state.notify(.locked(false))
+        observe(true, [left, right])
+        precondition(phase() == 3)
+        observe(false, [left])
+        precondition(phase() == 3)
+        observe(false, nil)
+        precondition(phase() == 5)
+        observe(false, [])
+        precondition(phase() == 0 && state.word(1) != desktop)
+        state.checkFlag(true)
+        precondition(phase() == 2)
+        observe(true, [left, right])
+        let beforeNotice = state.word(1)
+        state.notify(.locked(true))
+        precondition(phase() == 1 && state.word(1) == beforeNotice)
+        observe(true, [left, right], asleep: [2])
+        precondition(phase(2) == 4)
+        observe(true, [left, right])
+        let beforeSleep = state.word(1)
+        state.notify(.systemSleep(true))
+        state.notify(.displaySleep(true))
+        state.notify(.systemSleep(false))
+        precondition(phase() == 4)
+        state.notify(.displaySleep(false))
+        precondition(phase() != 1)
+        observe(true, [left, right])
+        precondition(phase() == 1 && state.word(1) != beforeSleep)
+        state.notify(.displaySleep(true))
+        observe(true, [left, right])
+        precondition(phase() == 4)
+        observe(true, [left, right], asleep: [1, 2])
+        observe(true, [left, right])
+        precondition(phase() == 1)
+        state.expire()
+        precondition(phase() == 5)
+        observe(true, [left, right])
+        state.checkFlag(nil)
+        precondition(phase() == 5)
+        observe(false, [], active: false)
+        precondition(phase() == 5)
+    }
+
+    static func checkCaptureSamples() {
+        for status in [SCFrameStatus.blank, .started, .stopped, .idle, .suspended] {
+            precondition(!CaptureState.accepts([.status: status.rawValue, .displayTime: UInt64(2)], after: 1))
+        }
+        var sample: [SCStreamFrameInfo: Any] = [.dirtyRects: [], .displayTime: UInt64(2)]
+        precondition(!CaptureState.accepts(sample, after: 1))
+        sample[.status] = SCFrameStatus.complete.rawValue
+        precondition(CaptureState.accepts(sample, after: 1))
+        precondition(!CaptureState.accepts(sample, after: 2))
+        sample[.displayTime] = nil
+        precondition(!CaptureState.accepts(sample, after: 1))
     }
 
     static func checkActiveDisplayList() {
@@ -644,10 +774,11 @@ private extension CoverTests {
         Thread.sleep(forTimeInterval: 0.2)
         let samples = Samples()
         func capture() -> UnsafeMutableRawPointer {
-            let handle = kettu_rd_macos_capture_create(CGMainDisplayID(), 640, 400, 60, false, {
+            let display = CGMainDisplayID()
+            let handle = kettu_rd_macos_capture_create(display, 640, 400, 60, false, {
                 context, buffer, w, h, _, _, _, _ in
                 Unmanaged<Samples>.fromOpaque(context!).takeUnretainedValue().sample(buffer, w, h)
-            }, Unmanaged.passUnretained(samples).toOpaque())
+            }, Unmanaged.passUnretained(samples).toOpaque(), CaptureMonitor.shared.verify(display))
             guard let handle else { fatalError("could not start a permitted stream") }
             return handle
         }

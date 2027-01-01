@@ -3,11 +3,15 @@ import IOKit
 
 enum CoverLock {
     static func isLocked() -> Bool {
+        consoleLocked() == true
+    }
+
+    static func consoleLocked() -> Bool? {
         let root = IORegistryGetRootEntry(kIOMainPortDefault)
-        guard root != IO_OBJECT_NULL else { return false }
+        guard root != IO_OBJECT_NULL else { return nil }
         defer { IOObjectRelease(root) }
         let value = IORegistryEntryCreateCFProperty(root, "IOConsoleLocked" as CFString, nil, 0)
-        return (value?.takeRetainedValue() as? NSNumber)?.boolValue == true
+        return (value?.takeRetainedValue() as? NSNumber)?.boolValue
     }
 
     // Run on a blocking worker. The main loop keeps the panels and input tap alive throughout.
@@ -148,13 +152,17 @@ enum CoverLock {
     }
 
     private static func loginWindows() -> [CGRect] {
+        loginWindowBounds(requireOpaque: true) ?? []
+    }
+
+    static func loginWindowBounds(requireOpaque: Bool) -> [CGRect]? {
         autoreleasepool {
             let level = Int(CGWindowLevelForKey(.screenSaverWindow))
             guard let list = CGWindowListCopyWindowInfo(.optionOnScreenOnly, kCGNullWindowID)
-                    as? [[String: Any]] else { return [] }
+                    as? [[String: Any]] else { return nil }
             return list.compactMap { window in
                 guard let layer = window[kCGWindowLayer as String] as? Int, layer > level,
-                      let alpha = window[kCGWindowAlpha as String] as? Double, alpha >= 0.99,
+                      !requireOpaque || (window[kCGWindowAlpha as String] as? Double ?? 0) >= 0.99,
                       let pid = window[kCGWindowOwnerPID as String] as? pid_t,
                       NSRunningApplication(processIdentifier: pid)?.bundleIdentifier == "com.apple.loginwindow",
                       let bounds = window[kCGWindowBounds as String] as? [String: Any] else { return nil }

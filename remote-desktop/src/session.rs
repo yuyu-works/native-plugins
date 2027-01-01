@@ -8,6 +8,7 @@
 //! - Non-blocking bounded `try_send` for `video.ack` and graceful frame-only drop on credit timeout
 //! - Zero-copy `Arc<CapturedFrame>` + `Bytes` outbound packet framing and per-frame telemetry
 
+mod capture;
 mod display_updates;
 use display_updates::DisplayUpdates;
 
@@ -105,6 +106,7 @@ struct InputRoutingState {
     // Includes a command being applied. A -> B -> A must drain both switches.
     outstanding: usize,
     shown_id: Option<u32>,
+    capture: Option<capture::CaptureGuard>,
 }
 
 impl InputRoutingState {
@@ -122,6 +124,7 @@ impl InputRoutingState {
             latest: displays.clone(),
             pending_display_id: None,
             shown_id: None,
+            capture: None,
             displays,
             active_display_index,
             outstanding: 0,
@@ -266,6 +269,7 @@ impl InputOwner {
 
 /// Coordinates all concurrent viewer sessions over a single authenticated Stream Bus connection.
 pub struct SessionManager {
+    audio: Option<crate::audio::Capture>,
     backend: Arc<dyn PlatformBackend>,
     bus: StreamBusHandle,
     stream_roles: HashMap<u32, StreamRole>,
@@ -281,6 +285,7 @@ impl SessionManager {
         Self {
             backend,
             bus,
+            audio: None,
             stream_roles: HashMap::new(),
             pending: HashMap::new(),
             running: HashMap::new(),
@@ -371,6 +376,11 @@ impl SessionManager {
 
     /// Immediately stops all viewer capture streams and closes active Stream Bus streams.
     pub async fn disconnect_all(&mut self) {
+        if let Some(audio) = self.audio.take() {
+            let id = audio.id;
+            drop(audio);
+            let _ = self.bus.end_stream(id).await;
+        }
         let running: Vec<(String, RunningViewer)> = self.running.drain().collect();
         for (_, viewer) in &running {
             viewer.stop();
@@ -406,6 +416,36 @@ impl SessionManager {
         };
 
         match payload.channel.as_str() {
+            "rd/audio" => {
+                if !crate::audio::available()
+                    || payload
+                        .meta
+                        .as_ref()
+                        .and_then(|m| m.get("v"))
+                        .and_then(|v| v.as_u64())
+                        != Some(1)
+                {
+                    let _ = self
+                        .bus
+                        .reject_stream(stream_id, "audio_unsupported", "Unsupported audio")
+                        .await;
+                    return;
+                }
+                if self
+                    .bus
+                    .accept_stream(stream_id, peer_window, CONTROL_RECV_WINDOW)
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                if let Some(old) = self.audio.take() {
+                    let id = old.id;
+                    drop(old);
+                    let _ = self.bus.end_stream(id).await;
+                }
+                self.audio = Some(crate::audio::Capture::start(stream_id, self.bus.clone()));
+            }
             "rd/control" => {
                 if self
                     .bus
@@ -755,6 +795,7 @@ impl SessionManager {
         let (ctrl_out_tx, mut ctrl_out_rx) = mpsc::channel::<PluginControlMessage>(256);
         // Count complete display messages in FIFO order. Reserving a control
         // queue slot says nothing about the writer's remaining stream credit.
+        let (capture_tx, capture_rx) = tokio::sync::watch::channel(());
         let (display_tx, display_rx) = tokio::sync::watch::channel(0u64);
         let (input_tx, input_rx) = mpsc::channel(512);
         let state_for_ctrl = input_state.clone();
@@ -778,6 +819,12 @@ impl SessionManager {
                         | PluginControlMessage::DisplaysChanged { .. }
                 ) {
                     display_tx.send_modify(|count| *count += 1);
+                } else if matches!(
+                    msg,
+                    PluginControlMessage::CapturePaused { .. }
+                        | PluginControlMessage::CaptureResumed { .. }
+                ) {
+                    capture_tx.send_replace(());
                 }
             }
             // The video loop may still be waiting on its own credit.
@@ -812,6 +859,7 @@ impl SessionManager {
                 cmd_rx,
                 ack_rx,
                 display_rx,
+                Some(capture_rx),
                 ctrl_out_tx,
                 cursors,
                 input_tx_for_loop,
@@ -896,12 +944,19 @@ impl SessionManager {
                             }
                             owner.current = Some((state_for_input.clone(), route.generation));
                         }
+                        let state = state_for_input.lock().unwrap_or_else(|e| e.into_inner());
+                        if state.route() != Some(route)
+                            || !state.capture_current(backend, route.display_id)
+                        {
+                            continue;
+                        }
                         let result = backend.inject_input(
                             route.display_id,
                             &event,
                             route.map_primary_modifier,
                             cursor_images,
                         );
+                        drop(state);
                         drop(owner);
                         match result {
                             InputResult::Ok(Some(cursor)) => input_cursors.send(cursor),
@@ -969,6 +1024,10 @@ impl SessionManager {
 
     async fn handle_stream_closed(&mut self, stream_id: u32) {
         self.bus.mark_closed(stream_id);
+        if self.audio.as_ref().is_some_and(|audio| audio.id == stream_id) {
+            self.audio = None;
+            return;
+        }
         let Some(role) = self.stream_roles.remove(&stream_id) else {
             return;
         };
@@ -1391,6 +1450,7 @@ enum DisplayStage {
 }
 
 struct ViewerPipeline {
+    capture: capture::CaptureNotices,
     display_stage: DisplayStage,
     bus: StreamBusHandle,
     video_stream_id: u32,
@@ -1463,7 +1523,7 @@ impl ViewerPipeline {
         let mode_changed = rate.is_some() != self.abr.app_controls_rate();
         self.abr.set_video_rate(rate, now);
         let taking_over = mode_changed && rate.is_some();
-        if taking_over && self.feed.target_fps() != self.abr.profile().target_fps {
+        if taking_over && self.feed.target().fps != self.abr.profile().target_fps {
             self.apply_capture_target(self.active_display().id);
         }
         let fps = self.abr.target_fps();
@@ -1551,7 +1611,7 @@ impl ViewerPipeline {
         now: Instant,
         quality_refine: bool,
     ) -> bool {
-        if self.abr.is_paused() {
+        if self.abr.is_paused() || !self.feed.is_current() {
             return false;
         }
         // At app rates the next decision needs the actual size of this frame.
@@ -1587,7 +1647,7 @@ impl ViewerPipeline {
         let meta = FrameEncodeMeta {
             width: self.target_w,
             height: self.target_h,
-            display_index: self.active_display_index,
+            display_index: self.feed.picture_index(self.active_display_index),
             timestamp_us: frame.timestamp_us,
             cursor_included: frame.cursor_included,
             emit_config,
@@ -1751,6 +1811,9 @@ impl ViewerPipeline {
         input_state: &Mutex<InputRoutingState>,
     ) -> bool {
         self.encoder_worker.mark_output_received();
+        if !self.feed.is_current() {
+            return true;
+        }
 
         if self.abr.is_paused() {
             if self.abr.target_fps() == 0 && out.frame.is_some() {
@@ -1762,7 +1825,7 @@ impl ViewerPipeline {
 
         // The next frame is a keyframe after a switch, so leaving these out breaks no picture.
         let of_shown_display = out.meta.captured_at >= self.shown_since
-            && out.meta.display_index == self.active_display_index;
+            && out.meta.display_index == self.feed.picture_index(self.active_display_index);
         if !of_shown_display {
             if self.pending_frame.is_some() {
                 self.flush_pending_frame();
@@ -1774,7 +1837,7 @@ impl ViewerPipeline {
             return true;
         };
 
-        if matches!(self.display_stage, DisplayStage::AwaitingPicture)
+        if (self.capture.resuming || matches!(self.display_stage, DisplayStage::AwaitingPicture))
             && self.codec == VideoCodec::H264
             && (!encoded_frame.is_keyframe || encoded_frame.avcc_config.is_none())
         {
@@ -1806,11 +1869,7 @@ impl ViewerPipeline {
                         avcc.len() as u32,
                     );
                     if let Ok(pkt_bytes) = encode_video_packet_bytes(&hdr, avcc) {
-                        match self
-                            .bus
-                            .send_frame_bytes(self.video_stream_id, pkt_bytes, VIDEO_CREDIT_TIMEOUT)
-                            .await
-                        {
+                        match self.send_picture(pkt_bytes).await {
                             Ok(()) => {
                                 self.last_sent_avcc = Some(avcc.clone());
                                 sent_config = true;
@@ -1857,13 +1916,30 @@ impl ViewerPipeline {
         };
         let wire_bytes = pkt_bytes.len() as u32;
 
-        match self
-            .bus
-            .send_frame_bytes(self.video_stream_id, pkt_bytes, VIDEO_CREDIT_TIMEOUT)
-            .await
-        {
+        match self.send_picture(pkt_bytes).await {
             Ok(()) => {
                 let send_end = Instant::now();
+                if !self.feed.is_current() {
+                    return true;
+                }
+                if self.capture.resuming {
+                    let locked = self.feed.state().is_some_and(|s| s as u8 == 1);
+                    if !self
+                        .capture_notice(PluginControlMessage::CaptureResumed {
+                            seq: frame_seq,
+                            locked,
+                            display_id: Some(self.active_display().id),
+                            display_index: Some(out.meta.display_index),
+                        })
+                        .await
+                    {
+                        return false;
+                    }
+                    if !self.feed.is_current() {
+                        return true;
+                    }
+                    self.capture.resuming = false;
+                }
                 match &mut self.display_stage {
                     DisplayStage::AwaitingNotice { replay } => *replay = true,
                     DisplayStage::AwaitingPicture
@@ -1874,10 +1950,9 @@ impl ViewerPipeline {
                             .iter()
                             .find(|d| d.index == self.active_display_index)
                             .map(|d| d.id);
-                        input_state
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .shown_id = shown;
+                        let mut state = input_state.lock().unwrap_or_else(|e| e.into_inner());
+                        state.capture = self.feed.state().map(|s| (s, self.feed.interrupted()));
+                        state.shown_id = shown;
                         self.display_stage = DisplayStage::Streaming;
                     }
                     _ => {}
@@ -1942,6 +2017,23 @@ impl ViewerPipeline {
         }
     }
 
+    async fn set_quality(&mut self, quality: QualityPreset) {
+        let previous = self.feed.target();
+        let asked_at = Instant::now();
+        self.abr.set_preset(quality);
+        self.reconfigure_target(IdrReason::Reconfigure).await;
+
+        // Checked capture only asks the OS for a new sample when the target changes.
+        if self.feed.state().is_none() {
+            return;
+        }
+        if previous == self.feed.target() {
+            self.replay_latest();
+        } else if (previous.width, previous.height) != (self.target_w, self.target_h) {
+            self.discard_pictures_before(asked_at);
+        }
+    }
+
     async fn reconfigure_target(&mut self, reason: IdrReason) {
         let disp = self.active_display();
         let (new_w, new_h) = compute_target_dimensions_for_profile(
@@ -2003,13 +2095,17 @@ impl ViewerPipeline {
             cursor_images: self.cursor_images,
         });
         if switched {
-            self.shown_since = asked_at;
-            self.pending_frame = None;
-            self.last_frame = None;
-            self.tail_timer_deadline = None;
-            self.static_refine_deadline = None;
-            self.refined_since_last_motion = false;
+            self.discard_pictures_before(asked_at);
         }
+    }
+
+    fn discard_pictures_before(&mut self, asked_at: Instant) {
+        self.shown_since = asked_at;
+        self.pending_frame = None;
+        self.last_frame = None;
+        self.tail_timer_deadline = None;
+        self.static_refine_deadline = None;
+        self.refined_since_last_motion = false;
     }
 
     fn emit_stats(&mut self) {
@@ -2051,6 +2147,7 @@ async fn run_viewer_loop(
     mut cmd_rx: mpsc::Receiver<SessionCommand>,
     mut ack_rx: mpsc::Receiver<AckSample>,
     mut display_rx: tokio::sync::watch::Receiver<u64>,
+    capture_rx: Option<tokio::sync::watch::Receiver<()>>,
     ctrl_out_tx: mpsc::Sender<PluginControlMessage>,
     cursors: CursorSender,
     input_tx: mpsc::Sender<InputTaskCommand>,
@@ -2114,6 +2211,10 @@ async fn run_viewer_loop(
     );
 
     let mut pipeline = ViewerPipeline {
+        capture: capture::CaptureNotices {
+            written: capture_rx,
+            resuming: false,
+        },
         display_stage: DisplayStage::AwaitingNotice { replay: false },
         bus,
         video_stream_id,
@@ -2177,6 +2278,9 @@ async fn run_viewer_loop(
                         let target = next.map(|d| d.id);
                         let switched = prev.map(|d| d.id) != target;
                         let reconfigure = prev != next;
+                        if !switched && target.is_some() && index != pipeline.active_display_index {
+                            pipeline.feed.renumber(index);
+                        }
                         pipeline.displays = new_displays;
                         pipeline.active_display_index = index;
                         if reconfigure {
@@ -2187,12 +2291,14 @@ async fn run_viewer_loop(
                     }
                     SessionCommand::Control(ctrl) => match ctrl {
                         HostControlMessage::SessionSetQuality { quality } => {
-                            pipeline.abr.set_preset(quality);
-                            pipeline.reconfigure_target(IdrReason::Reconfigure).await;
+                            pipeline.set_quality(quality).await;
                         }
                         HostControlMessage::SessionSelectDisplay { display_index } => {
                             if pipeline.displays.iter().any(|d| d.index == display_index) {
                                 let switched = pipeline.active_display_index != display_index;
+                                if !switched {
+                                    pipeline.feed.retry();
+                                }
                                 pipeline.active_display_index = display_index;
                                 pipeline.reconfigure_target(IdrReason::Reconfigure).await;
                                 pipeline.await_display_notice(&input_state);
@@ -2294,6 +2400,17 @@ async fn run_viewer_loop(
             // Priority 6: Inbound capture frames & cursor state updates from OS backend.
             ev = pipeline.feed.next() => {
                 match ev {
+                    FeedEvent::Paused(reason) => {
+                        {
+                            let mut state = input_state.lock().unwrap_or_else(|e| e.into_inner());
+                            state.shown_id = None;
+                            state.invalidate(&input_tx);
+                        }
+                        pipeline.invalidate_picture();
+                        if !pipeline.capture_notice(PluginControlMessage::CapturePaused { reason: reason.into() }).await {
+                            break;
+                        }
+                    }
                     FeedEvent::Frame(frame) => {
                         updates.captured();
                         if let ScreenSaverAction::Notify(code) = screen_saver.on_captured() {
