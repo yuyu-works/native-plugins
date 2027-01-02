@@ -295,6 +295,10 @@ impl SessionManager {
         }
     }
 
+    pub fn audio_signal(&self) -> Option<Arc<crate::mute::Signal>> {
+        self.audio.as_ref().map(|audio| audio.signal.clone())
+    }
+
     // Wake the manager even if the peer sends nothing after losing credit.
     pub async fn next_finished(&mut self) -> (String, u32, u32) {
         while let Some(result) = self.viewers.join_next().await {

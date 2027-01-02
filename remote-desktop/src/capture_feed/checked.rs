@@ -10,6 +10,7 @@ const POLL: Duration = Duration::from_millis(50);
 const MAX_STARTS: u32 = 5;
 const BUDGET: Duration = Duration::from_secs(30);
 const SLOW_RETRY: Duration = Duration::from_secs(15);
+const ASK_GAP: Duration = Duration::from_secs(1);
 
 // CaptureState.swift packs the phase in the low byte and a change counter above it.
 const DESKTOP: u8 = 0;
@@ -26,6 +27,8 @@ fn ready(state: u64) -> bool {
 struct Recovery {
     fast_until: Option<Instant>,
     due: Instant,
+    // The earliest a viewer may bring the next slow attempt.
+    ask_from: Instant,
     failures: u32,
 }
 
@@ -34,6 +37,7 @@ impl Recovery {
         Self {
             fast_until: Some(now + BUDGET),
             due: now,
+            ask_from: now,
             failures: 0,
         }
     }
@@ -60,6 +64,13 @@ impl Recovery {
             self.due = now + SLOW_RETRY;
         } else {
             self.due = (now + delay).min(end);
+        }
+    }
+
+    // A viewer asked again. Fast attempts already follow their own schedule.
+    fn ask(&mut self, now: Instant) {
+        if self.fast_until.is_none() {
+            self.due = self.due.min(now.max(self.ask_from));
         }
     }
 }
@@ -164,8 +175,14 @@ impl Checked {
     }
 
     pub(super) fn retry(&mut self) {
-        if self.changes.is_none() && self.recovery.is_none() && ready(self.state) {
-            self.reset(self.current_state(), Instant::now());
+        if self.changes.is_some() {
+            return;
+        }
+        let now = Instant::now();
+        if let Some(wait) = &mut self.recovery {
+            wait.ask(now);
+        } else if ready(self.state) {
+            self.reset(self.current_state(), now);
         }
     }
 
@@ -304,6 +321,7 @@ impl Checked {
                 .is_none_or(|worker| worker.is_finished())
             {
                 recovery.due = recovery.fast_until.unwrap_or(now + SLOW_RETRY);
+                recovery.ask_from = now + ASK_GAP;
                 self.start();
             }
         }

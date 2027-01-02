@@ -7,6 +7,59 @@ fn tone() -> Vec<f32> {
         .collect()
 }
 
+// Keep exactly the production PCM assembly and silence test, without a device.
+pub(crate) fn test_feeder(signal: Arc<Signal>) -> impl FnMut(&[f32], u64) {
+    let (tx, mut rx) = mpsc::channel(4);
+    let mut input = Input::new(tx).unwrap();
+    input.signal = signal;
+    move |pcm, first| {
+        input.feed(pcm, first).unwrap();
+        while rx.try_recv().is_ok() {}
+    }
+}
+
+#[test]
+fn source_change_keeps_the_stream_without_a_gap() {
+    let (tx, mut rx) = mpsc::channel(4);
+    let mut input = Input::new(tx).unwrap();
+    let mut clean = Encoder::new().unwrap();
+    let sample = tone();
+    input.route("a".into(), 0);
+    for n in 0..3 {
+        let start = 10_000 + n * 20_000;
+        input.feed(&sample[..960], start).unwrap();
+        if n == 1 {
+            input.route("b".into(), start + 5_000);
+        }
+        input.feed(&sample[960..], start + 10_000).unwrap();
+        let expected = clean
+            .encode(sample.as_slice().try_into().unwrap(), start)
+            .unwrap()
+            .unwrap();
+        assert_eq!(rx.try_recv().unwrap(), expected);
+        // The frame across the change started on the old device.
+        let heard = [None, None, Some(50_000)][n as usize];
+        assert_eq!(input.signal.latest("b").and_then(|l| l.audible), heard);
+    }
+}
+
+#[test]
+fn source_change_ignores_backlogged_samples_as_mute_evidence() {
+    let (tx, _rx) = mpsc::channel(4);
+    let mut input = Input::new(tx).unwrap();
+    input.route("a".into(), 0);
+    input.feed(&tone(), 0).unwrap();
+    input.route("b".into(), 30_000);
+    input.feed(&tone(), 20_000).unwrap();
+    assert_eq!(input.signal.latest("b").unwrap().audible, None);
+    input.feed(&[0.; SAMPLES], 40_000).unwrap();
+    assert_eq!(input.signal.latest("b").unwrap().audible, None);
+    input.feed_timed(&tone(), 60_000, None).unwrap();
+    assert_eq!(input.signal.latest("b").unwrap().audible, None);
+    input.feed(&tone(), 80_000).unwrap();
+    assert_eq!(input.signal.latest("b").unwrap().audible, Some(80_000));
+}
+
 #[test]
 fn packets_resume_after_ten_zero_frames_and_wrap() {
     let mut encoder = Encoder::new().unwrap();

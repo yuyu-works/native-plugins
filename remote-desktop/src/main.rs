@@ -17,6 +17,7 @@ mod frame_transform;
 mod input_tracker;
 mod keymap;
 mod mac_input;
+mod mute;
 mod platform;
 mod screen_saver;
 mod session;
@@ -46,6 +47,12 @@ const THIRD_PARTY_NOTICES: &str = include_str!("../THIRD_PARTY_NOTICES.md");
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(200);
 
 fn main() {
+    // Recovery also runs with Remote Desktop disabled. Do not start a screen
+    // backend, probe permissions or accept commands in this mode.
+    if std::env::var("YUYU_RD_RESTORE_ONLY").as_deref() == Ok("1") {
+        mute::Worker::restore_only();
+        return;
+    }
     if std::env::args().nth(1).as_deref() == Some("--licenses") {
         use std::io::Write;
         // A reader that stops early, as `head`, is no error.
@@ -186,6 +193,7 @@ async fn run_host(
     lock_budget: Duration,
 ) {
     let writer = StdioWriter::new();
+    let mute = mute::Worker::start(writer.clone());
     #[cfg(target_os = "windows")]
     let cover_supported = platform::windows::cover_supported();
     #[cfg(not(target_os = "windows"))]
@@ -357,6 +365,14 @@ async fn run_host(
                             break;
                         }
                     }
+                    HostStdioMessage::RdAudioMute { on } => {
+                        let stream = sessions.as_ref().and_then(SessionManager::audio_signal);
+                        if (on && stream.is_none()) || !mute.as_ref().is_some_and(|m| m.set(if on { stream } else { None })) {
+                            let _ = writer.send(&PluginStdioMessage::RdAudioMuteState {
+                                state: rd_protocol::stdio::MuteState::Unsupported,
+                            });
+                        }
+                    }
                     HostStdioMessage::RdProbe { id } => {
                         let permissions = backend.probe_permissions();
                         let displays = backend.list_displays();
@@ -473,6 +489,10 @@ async fn run_host(
                 }
             }
         }
+    }
+
+    if let Some(mute) = mute {
+        mute.stop();
     }
 
     // A transport error can also end the loop during an explicit removal.

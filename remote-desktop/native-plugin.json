@@ -1,7 +1,7 @@
 {
   "id": "sh.kettu.remote-desktop",
   "name": "Remote Desktop",
-  "version": "1.1.7",
+  "version": "1.1.8",
   "publisher": "@yuyu-works",
   "official": true,
   "runtimeTier": 3,
@@ -34,16 +34,16 @@
     "en": {
       "title": "Remote Desktop",
       "summary": "Low-latency hardware H.264 screen streaming and native keyboard, pointer, and IME input control for paired Yuyu Code devices.",
-      "description": "Official Tier 3 native remote desktop engine for macOS and Windows. Streams multi-display desktop video over Yuyu Code's encrypted Stream Bus with hardware H.264 encoding (plus OpenH264 and JPEG fallbacks), adaptive bitrate and zero-frame static idle suspension, and native pointer, wheel, shortcut, and Unicode IME input injection. You can listen to system sound on demand. On Mac, screen sharing automatically resumes after locking, unlocking or waking a display and keeps retrying while waiting for a picture."
+      "description": "Official Tier 3 native remote desktop engine for macOS and Windows. Streams multi-display desktop video over Yuyu Code's encrypted Stream Bus with hardware H.264 encoding (plus OpenH264 and JPEG fallbacks), adaptive bitrate and zero-frame static idle suspension, and native pointer, wheel, shortcut, and Unicode IME input injection. You can listen to system sound on demand. You can also mute the viewed computer’s own speakers while you listen. On Mac, screen sharing automatically resumes after locking, unlocking or waking a display and keeps retrying while waiting for a picture."
     },
     "zh-CN": {
       "title": "远程桌面",
       "summary": "为已配对的鱼鱼 Code 设备提供低延迟硬件 H.264 屏幕串流与原生键鼠、触控板及中文输入法控制。",
-      "description": "面向 macOS 与 Windows 的官方 Tier 3 原生远程桌面引擎。通过鱼鱼 Code 加密流总线实时传输多显示器桌面画面，支持硬件 H.264 编码（内置 OpenH264 软件编码与 JPEG 兜底）、四档自适应码率与静止零帧休眠，以及原生鼠标、滚轮、快捷键与 Unicode 中文输入注入。可以按需收听远端电脑的系统声音。Mac 锁屏、解锁或显示器唤醒后会自动恢复画面，暂时抓不到画面时会继续重试。"
+      "description": "面向 macOS 与 Windows 的官方 Tier 3 原生远程桌面引擎。通过鱼鱼 Code 加密流总线实时传输多显示器桌面画面，支持硬件 H.264 编码（内置 OpenH264 软件编码与 JPEG 兜底）、四档自适应码率与静止零帧休眠，以及原生鼠标、滚轮、快捷键与 Unicode 中文输入注入。可以按需收听远端电脑的系统声音。收听时可以让那台电脑自己的喇叭静音。Mac 锁屏、解锁或显示器唤醒后会自动恢复画面，暂时抓不到画面时会继续重试。"
     }
   },
   "releaseNotes": {
-    "en": "You can now hear the sound of the computer you’re viewing, whether it’s a Mac or a Windows PC. This needs a version of Yuyu Code with the speaker button. When you view a Mac, the picture now comes back by itself after the screen locks or unlocks, the display wakes up, or you plug a display back in. If the picture takes a while to return, Remote Desktop keeps trying, so you don’t have to reconnect.",
-    "zh-CN": "看远程桌面时，现在能听到那台电脑的声音，Mac 和 Windows 都可以，要配合带喇叭按钮的鱼鱼 Code。对面是 Mac 时，锁屏、解锁、屏幕睡醒或重新接上显示器以后，画面会自己回来。画面一时回不来，也会接着试，不用重新连接。"
+    "en": "When you listen to the computer you’re viewing, you can now mute its own speakers, so the sound plays only on your side and people near that computer don’t hear it. This needs a version of Yuyu Code with the mute button. Its speakers come back when you stop listening or disconnect, and changing the volume on that computer always wins. If the sound output there changes while you listen, such as when headphones are plugged in, the sound keeps going.",
+    "zh-CN": "听远程电脑的声音时，可以把那台电脑自己的喇叭静音：声音只在你这边响，那边旁边的人听不到，要配合带静音按钮的鱼鱼 Code。你不听了或断开以后，那边会自己恢复；有人在那台电脑上动了音量，以那边为准。听着的时候，那边插上耳机或换了声音输出，声音会接着来。"
   }
 }

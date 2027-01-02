@@ -37,6 +37,8 @@ pub const PLUGIN_CAPABILITIES: &[&str] = &[
     // The host can open one shared rd/audio stream for system sound.
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     "audio.capture",
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    "audio.mute",
     // Native Mac capture sends capture.paused and capture.resumed on rd/control.
     #[cfg(target_os = "macos")]
     "capture.pause",
@@ -53,7 +55,7 @@ pub fn ready_capabilities(
         .copied()
         .filter(|&name| match name {
             "screen.cover" => cover_supported,
-            "audio.capture" => audio_supported,
+            "audio.capture" | "audio.mute" => audio_supported,
             "capture.pause" => capture_pause,
             _ => true,
         })
@@ -161,6 +163,8 @@ pub enum HostStdioMessage {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         stream_bus: Option<StreamBusHandshake>,
     },
+    #[serde(rename = "rd.audio.mute")]
+    RdAudioMute { on: bool },
     #[serde(rename = "rd.probe")]
     RdProbe { id: Value },
     #[serde(rename = "rd.cover")]
@@ -177,10 +181,21 @@ pub enum HostStdioMessage {
     Quit,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MuteState {
+    Off,
+    On,
+    Local,
+    Unsupported,
+}
+
 /// Messages emitted by the plugin on `stdout` (one JSON object per line).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum PluginStdioMessage {
+    #[serde(rename = "rd.audio.mute.state")]
+    RdAudioMuteState { state: MuteState },
     #[serde(rename = "rd.cover.result", rename_all = "camelCase")]
     RdCoverResult {
         id: Value,
@@ -252,6 +267,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn mute_accepts_only_boolean_requests() {
+        let parse = serde_json::from_str::<HostStdioMessage>;
+        assert!(parse(r#"{"type":"rd.audio.mute","on":true}"#).is_ok());
+        assert!(parse(r#"{"type":"rd.audio.mute","on":"false"}"#).is_err());
+    }
+
+    #[test]
     fn ready_gates_cover_audio_and_capture_pause_independently() {
         let desktop = cfg!(any(target_os = "macos", target_os = "windows"));
         let mac = cfg!(target_os = "macos");
@@ -262,6 +284,7 @@ mod tests {
                     let has = |name: &str| caps.iter().any(|cap| cap == name);
                     assert_eq!(has("screen.cover"), desktop && cover);
                     assert_eq!(has("audio.capture"), desktop && audio);
+                    assert_eq!(has("audio.mute"), desktop && audio);
                     assert_eq!(has("capture.pause"), mac && pause);
                     assert!(has("video.rate"));
                 }
@@ -408,6 +431,7 @@ mod tests {
         if cfg!(any(target_os = "macos", target_os = "windows")) {
             expected.push("screen.cover");
             expected.push("audio.capture");
+            expected.push("audio.mute");
         }
         if cfg!(target_os = "macos") {
             expected.push("capture.pause");

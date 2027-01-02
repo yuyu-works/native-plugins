@@ -10,7 +10,8 @@
 #include <string>
 
 using namespace Microsoft::WRL;
-using OutputCallback = int (*)(void*, const float*, UINT32, UINT64);
+using OutputCallback = int (*)(void*, const float*, UINT32, UINT64, UINT64);
+using RouteCallback = void (*)(void*, const wchar_t*, UINT32, UINT64);
 
 namespace {
 DWORD parentPid() {
@@ -65,7 +66,7 @@ HRESULT excludingApp(ComPtr<IAudioClient>& client, void* ctx, OutputCallback sen
         __uuidof(IAudioClient), &prop, handler.Get(), &op);
     if (FAILED(hr)) return hr;
     for (int i = 0; i < 400; ++i) {
-        if (!send(ctx, nullptr, 0, 0)) return E_ABORT;
+        if (!send(ctx, nullptr, 0, 0, 0)) return E_ABORT;
         if (WaitForSingleObject(handler->done, 10) == WAIT_OBJECT_0) {
             client = handler->client;
             return handler->result;
@@ -104,6 +105,7 @@ UINT64 qpcUs() {
 struct WasapiOutput {
     void* ctx;
     OutputCallback send;
+    RouteCallback onRoute;
     IMMDeviceEnumerator* devices;
     bool process;
     ComPtr<IMMDevice> output;
@@ -112,9 +114,12 @@ struct WasapiOutput {
     PacketClock clock;
     std::vector<float> pcm;
 
-    bool alive() { return send(ctx, nullptr, 0, 0) != 0; }
+    bool alive() { return send(ctx, nullptr, 0, 0, 0) != 0; }
+    void route(const std::wstring& id) {
+        onRoute(ctx, id.c_str(), static_cast<UINT32>(id.size()), qpcUs());
+    }
     UINT64 now() { return GetTickCount64(); }
-    bool gap() { return send(ctx, nullptr, 0, 1) != 0; }
+    bool gap() { return send(ctx, nullptr, 0, 1, 0) != 0; }
     void wait() { Sleep(20); }
 
     HRESULT current(std::wstring& id) {
@@ -169,7 +174,10 @@ struct WasapiOutput {
         if (FAILED(hr)) return hr;
         const auto age = clock.age(qpcUs(), first, status, frames);
         if (clock.discontinuous && !gap()) return E_ABORT;
-        return send(ctx, pcm.data(), frames, age) ? S_OK : E_ABORT;
+        // Estimated timestamps remain useful for playback, never as proof of
+        // when WASAPI actually sampled an already buffered packet.
+        return send(ctx, pcm.data(), frames, age, clock.estimated ? 0 : first / 10)
+            ? S_OK : E_ABORT;
     }
 };
 
@@ -178,16 +186,24 @@ struct WasapiOutput {
 template<class Source>
 int followOutput(Source& source, bool process) {
     std::wstring active;
+    std::wstring routed;
     UINT64 checkAt = 0;
     UINT64 retryUntil = 0;
     bool restart = false;
     while (source.alive()) {
         const auto now = source.now();
-        if (active.empty() || (!process && now >= checkAt)) {
+        if (active.empty() || now >= checkAt) {
             checkAt = now + 200;
             std::wstring current;
             auto hr = source.current(current);
-            if (FAILED(hr) || current != active) {
+            if (process && !active.empty()) {
+                // Process loopback follows the mix without reopening the client.
+                // A change of default still invalidates the previous evidence.
+                if (current != routed) {
+                    source.route(current);
+                    routed = current;
+                }
+            } else if (FAILED(hr) || current != active) {
                 if (!active.empty()) {
                     source.close();
                     active.clear();
@@ -204,6 +220,8 @@ int followOutput(Source& source, bool process) {
                     continue;
                 }
                 active = current;
+                source.route(current);
+                routed = current;
                 if (restart && !source.gap()) break;
                 restart = false;
             }
@@ -217,6 +235,8 @@ int followOutput(Source& source, bool process) {
         if (hr == E_ABORT) return 0;
         if (hr != AUDCLNT_E_DEVICE_INVALIDATED && hr != AUDCLNT_E_RESOURCES_INVALIDATED)
             return failure(hr);
+        // Expire the old proof even if reopening the same endpoint takes time.
+        source.route(L"");
         if (!retryUntil) retryUntil = now + 1000;
         if (now >= retryUntil) return 3;
         active.clear();
@@ -226,7 +246,7 @@ int followOutput(Source& source, bool process) {
     return 0;
 }
 
-int run(void* ctx, OutputCallback send) {
+int run(void* ctx, OutputCallback send, RouteCallback route) {
     ComPtr<IMMDeviceEnumerator> devices;
     auto hr = CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
                                IID_PPV_ARGS(&devices));
@@ -239,7 +259,7 @@ int run(void* ctx, OutputCallback send) {
     os.dwOSVersionInfoSize = sizeof(os);
     if (!version || version(&os) != 0) return 3;
     const bool process = os.dwBuildNumber >= 20348;
-    WasapiOutput source{ctx, send, devices.Get(), process};
+    WasapiOutput source{ctx, send, route, devices.Get(), process};
     return followOutput(source, process);
 }
 }
@@ -263,10 +283,12 @@ extern "C" int rd_audio_test_clock() {
 
 extern "C" int rd_audio_available() { return 1; }
 
-extern "C" int rd_audio_run(void* ctx, OutputCallback send) {
+extern "C" UINT64 rd_audio_clock_us() { return qpcUs(); }
+
+extern "C" int rd_audio_run(void* ctx, OutputCallback send, RouteCallback route) {
     auto hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     if (FAILED(hr)) return failure(hr);
-    auto result = run(ctx, send);
+    auto result = run(ctx, send, route);
     CoUninitialize();
     return result;
 }
