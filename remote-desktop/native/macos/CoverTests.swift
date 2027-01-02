@@ -782,6 +782,12 @@ private extension CoverTests {
             guard let handle else { fatalError("could not start a permitted stream") }
             return handle
         }
+        // The app reads the state every 50 ms. Without a reader it expires between sparse frames.
+        let reader = DispatchSource.makeTimerSource(queue: .global(qos: .userInitiated))
+        reader.schedule(deadline: .now(), repeating: .milliseconds(50))
+        reader.setEventHandler { _ = CaptureMonitor.shared.word(CGMainDisplayID()) }
+        reader.resume()
+        defer { reader.cancel() }
         var handle = capture()
         samples.check(true)
         let first = cover.apply(CoverSettings(image: red.path))

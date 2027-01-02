@@ -44,6 +44,26 @@ fn a_slow_setup_counts_towards_thirty_seconds_before_slow_retries() {
     assert_eq!(recovery.due, start + Duration::from_secs(45));
 }
 
+#[test]
+fn asking_again_only_moves_slow_retries_and_at_most_once_a_second() {
+    let start = Instant::now();
+    let at = |ms| start + Duration::from_millis(ms);
+    let mut recovery = Recovery::new(start);
+    recovery.due = at(300);
+    recovery.ask(start);
+    assert_eq!(recovery.due, at(300));
+    recovery.fast_until = None;
+    recovery.due = at(15_000);
+    recovery.ask_from = at(1_000);
+    for ms in [200, 400, 1_200] {
+        recovery.ask(at(ms));
+        assert_eq!(recovery.due, at(1_000));
+    }
+    recovery.due = at(15_000);
+    recovery.ask(at(7_000));
+    assert_eq!(recovery.due, at(7_000));
+}
+
 struct Attempt {
     frames: mpsc::Sender<CaptureEvent>,
     interrupted: Arc<Semaphore>,
@@ -214,7 +234,7 @@ fn reach_slow_retries(capture: &mut Checked) -> Instant {
 }
 
 #[tokio::test]
-async fn the_sixth_start_delivers_a_picture_after_fifteen_seconds() {
+async fn asking_again_brings_slow_starts_forward_but_not_within_a_second() {
     let (_, mut feed, mut attempts) = open(0);
     pause(&mut feed, "unlocked").await;
     let capture = feed.checked.as_mut().unwrap();
@@ -235,8 +255,24 @@ async fn the_sixth_start_delivers_a_picture_after_fifteen_seconds() {
             assert!(matches!(event, Some(FeedEvent::Paused("interrupted"))));
         }
     }
-    let due = start + Duration::from_millis(19_500);
+    assert_eq!(
+        capture.recovery.as_ref().unwrap().due,
+        start + Duration::from_millis(19_500)
+    );
+    // Each request moves the next start to one second after the previous one.
+    let mut due = start + Duration::from_millis(5_500);
     capture.retry();
+    capture.retry();
+    assert!(capture.advance(due - Duration::from_millis(1)).is_none());
+    assert!(capture.changes.is_none());
+    let pending = start_at(capture, &mut attempts, due).await;
+    // A start in progress is left alone.
+    capture.retry();
+    assert!(!pending.interrupted.is_closed());
+    assert_eq!(capture.recovery.as_ref().unwrap().due, due + SLOW_RETRY);
+    assert!(interrupt_at(capture, pending, due).is_none());
+    capture.retry();
+    due += Duration::from_secs(1);
     assert!(capture.advance(due - Duration::from_millis(1)).is_none());
     assert!(capture.changes.is_none());
     let fresh = start_at(capture, &mut attempts, due).await;

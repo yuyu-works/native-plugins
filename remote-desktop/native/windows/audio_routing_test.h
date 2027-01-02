@@ -6,6 +6,8 @@ struct FakeOutput {
     int invalidAt = -1;
     std::wstring id;
     std::vector<std::wstring> heard;
+    std::vector<std::wstring> routes;
+    void route(const std::wstring& next) { routes.push_back(next); }
     int gaps = 0;
     int opens = 0;
     bool overlap = false;
@@ -42,11 +44,13 @@ extern "C" int rd_audio_test_routing() {
     if (followOutput(f, false) != 0 || f.active || f.overlap) return 1;
     const std::vector<std::wstring> expected{L"speaker", L"phones", L"phones", L"usb", L"usb"};
     if (f.heard != expected || f.opens != 4 || f.gaps != 3) return 2;
+    if (f.routes != std::vector<std::wstring>{L"speaker", L"phones", L"usb", L"", L"usb"}) return 5;
     FakeOutput missing;
     missing.defaults = {L"A", L"", L"", L"", L"", L"", L"", L""};
     if (followOutput(missing, false) != 1 || missing.active || missing.heard.size() != 1) return 3;
     FakeOutput process;
     process.defaults = {L"A", L"B"};
     if (followOutput(process, true) != 0 || process.opens != 1 || process.active) return 4;
+    if (process.routes != process.defaults) return 6;
     return 0;
 }

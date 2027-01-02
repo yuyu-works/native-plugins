@@ -5,6 +5,7 @@
 const SWIFT_SOURCES: &[&str] = &[
     "native/macos/KettuRDBridge.swift",
     "native/macos/SystemAudio.swift",
+    "native/macos/OutputMute.swift",
     "native/macos/CoverLock.swift",
     "native/macos/CoverInput.swift",
     "native/macos/CoverFilters.swift",
@@ -27,6 +28,7 @@ fn main() {
     {
         build_windows_resources();
         println!("cargo:rerun-if-changed=native/windows/system_audio.cpp");
+        println!("cargo:rerun-if-changed=native/windows/output_mute.cpp");
         println!("cargo:rerun-if-changed=native/windows/audio_routing_test.h");
         let mut audio = cc::Build::new();
         if std::env::var("PROFILE").as_deref() != Ok("release") {
@@ -35,9 +37,11 @@ fn main() {
         audio.cpp(true)
             .flag("/std:c++17")
             .file("native/windows/system_audio.cpp")
+            .file("native/windows/output_mute.cpp")
             .compile("system_audio");
         println!("cargo:rustc-link-lib=Mmdevapi");
         println!("cargo:rustc-link-lib=Ole32");
+        println!("cargo:rustc-link-lib=Advapi32");
     }
 }
 
